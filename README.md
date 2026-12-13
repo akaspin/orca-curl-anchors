@@ -65,3 +65,7 @@ above.
 
 [Even Speed](https://github.com/akaspin/orca-even-speed): list Curl Anchors first, Even Speed
 second, so that the speed analysis sees the anchors.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
