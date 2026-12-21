@@ -25,7 +25,10 @@ TAIL_AREA = 6.0 * 6.0                               # length_thresh_well_support
 
 
 def _polys(g):
-    return [g] if isinstance(g, Polygon) else list(getattr(g, "geoms", []))
+    """The polygons of a geometry; set operations may leave lines and points in a collection."""
+    if isinstance(g, Polygon):
+        return [] if g.is_empty else [g]
+    return [p for q in getattr(g, "geoms", []) for p in _polys(q)]
 
 
 def slices(mesh, h=0.2):

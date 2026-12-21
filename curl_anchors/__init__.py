@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.1.0"
+# version = "0.2.0"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -18,10 +18,15 @@ Two steps of the slicing pipeline:
                       -> seams and intermediate lines -> raw anchor shape, in the frame of the
                       object's slices (checked against the slices themselves). Seconds; cached
                       by geometry.
-  psGCodePostProcess  the anchors are written into the G-code layer by layer (one loop or one
-                      stroke per layer, own lift/travel/retract, `; FEATURE: Anchor`; on the
+  psGCodePostProcess  the anchors are written into the G-code layer by layer, each instance's
+                      block right after its start marker (its nozzle and filament; one loop or
+                      one stroke per layer, the machine left as found, tagged `Anchor`; on the
                       first layer a brim, width and gap from the plugin's config). On Bambu
-                      printers this runs right after slicing on the file the preview shows.
+                      printers this runs right after slicing on the file the preview shows,
+                      on the others when the G-code is exported.
+
+A panel under the 3D view shows the work and then the result, a notification repeats it after
+slicing.
 
 Packed as one wheel (Orca refuses a plugin folder holding both a .py and a .whl): this file is
 the package `curl_anchors`, the algorithm modules (anchor_trees, seam_lines,
@@ -33,7 +38,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import sys
 import time
 import traceback
@@ -102,6 +106,7 @@ _CONFIG_UI = """
            background: var(--orca-bg, #eee); color: inherit; cursor: pointer; }
   button.main { background: var(--orca-accent, #009688); color: var(--orca-accent-fg, #fff); border-color: transparent; }
   button:disabled { opacity: .45; cursor: default; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--orca-accent, #009688); outline-offset: 1px; }
 </style>
 <div class="row"><label for="enabled">Anchors</label>
   <span><input type="checkbox" id="enabled"></span>
@@ -155,6 +160,100 @@ _CONFIG_UI = """
   window.orca.onConfig(show);
 </script>
 """
+
+_PANEL_HTML = """
+<style>
+  body { font: 13px var(--orca-font, -apple-system, sans-serif); color: var(--orca-fg, #222);
+         background: var(--orca-bg, #fff); margin: 0; padding: 8px 12px; }
+  .top { display: flex; justify-content: space-between; gap: 12px; }
+  .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pct { color: var(--orca-muted, #888); }
+  .bar { height: 6px; margin-top: 7px; border-radius: 3px; background: var(--orca-border, #ddd); overflow: hidden; }
+  .fill { height: 100%; width: 0; background: var(--orca-accent, #009688); transition: width .2s; }
+  .done .fill { background: var(--orca-muted, #888); }
+</style>
+<div id="box"><div class="top"><span class="text" id="text">Curl Anchors</span><span class="pct" id="pct"></span></div>
+<div class="bar"><div class="fill" id="fill"></div></div></div>
+<script>
+  var timer = null;
+  function show(s) {
+    if (!s) return;
+    document.getElementById("text").textContent = s.text || "";
+    document.getElementById("pct").textContent = s.done ? "" : Math.round(100 * (s.p || 0)) + " %";
+    document.getElementById("fill").style.width = (100 * (s.p || 0)) + "%";
+    document.getElementById("box").className = s.done ? "done" : "";
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (s.done) timer = setTimeout(function () { window.orca.postMessage({hide: s.run}); }, s.hold_ms || 8000);
+  }
+  window.orca.onMessage(show);
+  window.orca.postMessage({want: "state"});
+</script>
+"""
+
+
+class _Panel:
+    """A small panel under the 3D view while Curl Anchors works: stage and share done, then the
+    result for a few seconds. Only the non-blocking calls (create_dock_panel, post, show, hide) are
+    made from the slicing steps: a blocking one there can deadlock Orca (the window may be waiting
+    for the slicing thread)."""
+
+    def __init__(self):
+        self.h = None
+        self.state = {"p": 0.0, "text": "", "done": True, "run": 0}
+        self.sent = None
+
+    def _ui(self):
+        return getattr(getattr(orca, "host", None), "ui", None)
+
+    def _on_message(self, data):            # the UI thread
+        if not isinstance(data, dict) or self.h is None:
+            return
+        if data.get("want"):
+            self.h.post(self.state)
+        elif "hide" in data and data["hide"] == self.state["run"] and self.state["done"]:
+            self.h.hide()
+
+    def _on_close(self):
+        self.h = None
+
+    def start(self):
+        self.state = {"p": 0.0, "text": "Curl Anchors: starting", "done": False, "run": self.state["run"] + 1}
+        self.sent = None
+        ui = self._ui()
+        if ui is None:
+            return
+        try:
+            if self.h is not None and self.h.is_open():
+                self.h.show()
+                self.h.post(self.state)
+            else:
+                self.h = ui.create_dock_panel(_PANEL_HTML, title="Curl Anchors", width=420, height=70,
+                                              on_message=self._on_message, on_close=self._on_close, dock="bottom")
+        except Exception:
+            self.h = None
+
+    def progress(self, p, text):
+        if self.state["done"]:
+            self.start()
+        self.state.update(p=max(0.0, min(1.0, p)), text="Curl Anchors: " + text)
+        key = (int(self.state["p"] * 100), text)
+        if self.h is not None and key != self.sent:
+            self.sent = key
+            try:
+                self.h.post(self.state)
+            except Exception:
+                pass
+
+    def finish(self, text):
+        self.state.update(p=1.0, text="Curl Anchors: " + text, done=True)
+        if self.h is not None:
+            try:
+                self.h.post(self.state)
+            except Exception:
+                pass
+
+
+_PANEL = _Panel()
 
 _CACHE = {}          # geometry hash -> (part, body, lines) in the object frame (bed z=0)
 
@@ -229,37 +328,21 @@ def _geo_key(mesh):
     return h.hexdigest()
 
 
-def _gcode_objects(lines, z_ref):
-    """Bbox centre and size of the outer walls of each `; OBJECT_ID:` on the layer z_ref
-    (no ids: the whole layer as one object)."""
-    import numpy as np
-    z = None; oid = "all"; feat = ""; x = y = 0.0; boxes = {}
-    for ln in lines:
-        if ln.startswith("; Z_HEIGHT:"):
-            z = float(ln.split(":")[1])
-        elif ln.startswith("; OBJECT_ID:"):
-            oid = ln.split(":")[1].strip()
-        elif ln.startswith("; start printing object, unique label id:"):      # Orca, Bambu printers
-            oid = ln.rsplit(":", 1)[1].strip()
-        elif ln.startswith("; stop printing object"):
-            oid = "all"
-        elif ln.startswith("; FEATURE:"):
-            feat = ln[10:].strip()
-        elif ln.startswith("G1") or ln.startswith("G0"):
-            mx = re.search(r"X([-\d.]+)", ln); my = re.search(r"Y([-\d.]+)", ln); me = re.search(r"E([-\d.]+)", ln)
-            nx = float(mx.group(1)) if mx else x; ny = float(my.group(1)) if my else y
-            if z is not None and abs(z - z_ref) < 1e-4 and feat == "Outer wall" and me and float(me.group(1)) > 0:
-                b = boxes.setdefault(oid, [np.inf, np.inf, -np.inf, -np.inf])
-                b[0] = min(b[0], x, nx); b[1] = min(b[1], y, ny); b[2] = max(b[2], x, nx); b[3] = max(b[3], y, ny)
-            x, y = nx, ny
-    return {k: (np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), np.array([b[2] - b[0], b[3] - b[1]]))
-            for k, b in boxes.items()}
+def _summary(st, anchors):
+    """'12 anchors on 3 objects: 3.4 m, 1.2 g' or why there are none."""
+    if not st.get("blocks"):
+        return "no edges to anchor" if not anchors else "no anchor fitted on this plate"
+    n, k = st["instances"], st.get("anchors") or anchors
+    obj = f" on {n} objects" if n > 1 else ""
+    out = f" ({st['left_out']} left out: inside another object)" if st.get("left_out") else ""
+    return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g"
 
 
 class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
     def __init__(self):
         super().__init__()
-        self._objects = {}       # PrintObject id -> dict(part, body, lines, ref)
+        self._objects = {}       # PrintObject id -> dict(part, body, lines, ref, index, name, edges)
+        self._last = None
 
     def get_name(self):
         return "Curl Anchors"
@@ -284,15 +367,35 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
                 if ctx.step == orca.slicing.Step.psGCodePostProcess and ctx.gcode_path:
                     return self._on_gcode(ctx, cfg)
             return orca.ExecutionResult.success()
+        except _Cancelled:
+            _PANEL.finish("slicing cancelled")
+            return orca.ExecutionResult.skipped("Curl Anchors: cancelled")
         except Exception:
             # fatal: a recoverable failure is only logged, and a G-code without the anchors the
             # user expects must not pass silently
-            return orca.ExecutionResult.failure(orca.PluginResult.FatalError,
-                                                "Curl Anchors failed:\n" + traceback.format_exc())
+            tb = traceback.format_exc()
+            print("Curl Anchors failed:\n" + tb, file=sys.stderr, flush=True)   # Orca's message cuts it
+            _PANEL.finish("failed, see the slicing error")
+            return orca.ExecutionResult.failure(orca.PluginResult.FatalError, "Curl Anchors failed:\n" + tb)
 
     def _on_slice(self, ctx, cfg):
         import anchor_trees
         obj = ctx.object
+        pr = getattr(ctx, "print", None)
+        ids = [o.id() for o in pr.objects()] if pr is not None else []
+        if ids:                                  # objects gone from the print
+            self._objects = {k: v for k, v in self._objects.items() if k in ids}
+        index = ids.index(obj.id()) if obj.id() in ids else None
+        where = f"object {index + 1} of {len(ids)}: " if index is not None and len(ids) > 1 else ""
+        lo, hi = (index / len(ids), (index + 1) / len(ids)) if index is not None and ids else (0.0, 1.0)
+        cancelled = getattr(ctx, "cancelled", lambda: False)
+
+        def note(p, text):
+            if cancelled():
+                raise _Cancelled
+            _PANEL.progress(0.9 * (lo + (hi - lo) * p), where + text)
+
+        note(0.0, "reading the part")
         mesh = _object_mesh(obj)
         if mesh is None:
             return orca.ExecutionResult.skipped("Curl Anchors: no model part")
@@ -303,51 +406,70 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         t = time.time()
         if key not in _CACHE:
             with contextlib.redirect_stdout(io.StringIO()):             # the fit prints per point
-                body, lines, info = anchor_trees.build_object(mesh, log=lambda *_: None)
+                body, lines, info = anchor_trees.build_object(mesh, log=lambda *_: None, progress=note)
             _CACHE[key] = (body, lines, info)
         body, lines, info = _CACHE[key]
-        self._objects[obj.id()] = dict(part=mesh, body=body, lines=lines, ref=ref)
+        try:
+            name = obj.model_object().name
+        except Exception:
+            name = None
+        self._objects[obj.id()] = dict(part=mesh, body=body, lines=lines, bodies=info.get("bodies"), ref=ref,
+                                       index=index, name=name,
+                                       anchors=len(lines), too_many=info.get("too_many", 0))
+        note(1.0, f"{len(lines)} anchors")
         return orca.ExecutionResult.success(
             f"Curl Anchors: object {obj.id()}: seams {info['seams']}, intermediate {info['lines']}, "
+            f"lower than 1 mm {info.get('low', 0)}, with no way to the bed {info.get('closed', 0)}, "
             f"grid {info['grid']} mm, {time.time() - t:.1f} s")
 
     def _on_gcode(self, ctx, cfg):
-        import numpy as np
-        import trimesh
         import gcode_anchors as G
-        objs = [o for o in self._objects.values() if o["body"] is not None]
-        if not objs:
+        with open(ctx.gcode_path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            text = f.read()
+        if "; ANCHOR_START" in text:             # the hook fires again on export
+            return orca.ExecutionResult.skipped("Curl Anchors: already applied")
+        items = list(self._objects.values())
+        anchors = sum(o["anchors"] for o in items if o["body"] is not None)
+        if not any(o["body"] is not None for o in items):
+            lat = max((o.get("too_many", 0) for o in items), default=0)
+            self._last = (f"no anchors: {lat} overhang edges, a lattice or a texture" if lat else
+                          "no edges to anchor")
+            _PANEL.finish(self._last)
             return orca.ExecutionResult.success("Curl Anchors: nothing to anchor")
-        with open(ctx.gcode_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-        lw = next((float(l.split(":")[1]) for i, l in enumerate(lines) if l.startswith("; LINE_WIDTH:")
-                   and i and lines[i - 1].startswith("; FEATURE: Outer wall")), None)
-        if lw:
-            G.LW = lw
-        parts, bodies, seams, used = [], [], [], 0
-        cache_g = {}
-        for o in objs:
-            zr = round(o["ref"]["z"], 4)
-            if zr not in cache_g:
-                cache_g[zr] = _gcode_objects(lines, zr)
-            want = np.array(o["ref"]["size"]) - G.LW            # walls sit lw/2 inside the slice
-            for gid, (c, sz) in cache_g[zr].items():
-                if np.all(np.abs(sz - want) < max(0.3, 0.02 * want.max())):
-                    d = np.r_[c - np.array(o["ref"]["center"]), 0.0]
-                    p = o["part"].copy(); p.apply_translation(d); parts.append(p)
-                    b = o["body"].copy(); b.apply_translation(d); bodies.append(b)
-                    seams += [q + d for q in o["lines"]]
-                    used += 1
-        if not used:
-            return orca.ExecutionResult.success("Curl Anchors: no object of the G-code matched the slices")
-        part = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
-        body = trimesh.util.concatenate(bodies) if len(bodies) > 1 else bodies[0]
+        cancelled = getattr(ctx, "cancelled", lambda: False)
+
+        def note(p, text):
+            if cancelled():
+                raise _Cancelled
+            _PANEL.progress(0.9 + 0.1 * p, text)
+
+        note(0.0, "writing the anchors")
         msg = []
-        out = G.insert_anchors(lines, part, body, seams, log=msg.append,
-                               brim=(cfg["brim_width"], cfg["brim_gap"]))
-        with open(ctx.gcode_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-        return orca.ExecutionResult.success(f"Curl Anchors: {used} object(s); " + "; ".join(msg))
+        out, st = G.anchor_gcode(text.splitlines(), items, log=msg.append,
+                                 brim=(cfg["brim_width"], cfg["brim_gap"]), progress=note)
+        if st.get("blocks"):
+            with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                f.write("\n".join(out) + "\n")
+        self._last = _summary(st, anchors)
+        _PANEL.finish(self._last)
+        return orca.ExecutionResult.success("Curl Anchors: " + "; ".join(msg))
+
+    def on_lifecycle_event(self, event, context):
+        # SlicingJobComplete comes on the UI thread: a notification is safe there (not from the step)
+        ev = getattr(getattr(orca, "LifecycleEvent", None), "SlicingJobComplete", None)
+        if event != ev:
+            return
+        line, self._last = self._last, None
+        ui = getattr(getattr(orca, "host", None), "ui", None)
+        if line and ui is not None and hasattr(ui, "NotificationLevel"):
+            try:
+                ui.push_notification(ui.NotificationLevel.RegularNotificationLevel, "Curl Anchors: " + line)
+            except Exception:
+                pass
+
+
+class _Cancelled(Exception):
+    pass
 
 
 @orca.plugin

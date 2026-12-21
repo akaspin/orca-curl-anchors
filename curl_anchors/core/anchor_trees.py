@@ -279,24 +279,23 @@ def fit_tip(mesh, out, tip, p=P):
     dist = np.linalg.norm(cand - tip[:2], axis=1)
     ts = np.linspace(0, 1, 24)
     margin = {}                                   # (R index, cand index) -> min(clear - rr) or None
+    axes = {}                                     # cand index -> (axis points, their signed distance)
 
     def margins(ri, idx):
         need = [k for k in idx if (ri, k) not in margin]
-        if need:
-            R = rs[ri]; rr = r0 + (R - r0) * ts
-            pts, own = [], []
-            for k in need:
-                ax = tip[None, :] * (1 - ts[:, None]) + np.r_[cand[k], 0.0][None, :] * ts[:, None]
-                far = np.linalg.norm(ax - tip, axis=1) - rr > p["free"]      # past the weld zone
-                if not far.any():
-                    margin[(ri, k)] = None
-                    continue
-                pts.append(ax[far]); own.append((k, rr[far]))
-            if pts:
-                sd = trimesh.proximity.signed_distance(mesh, np.vstack(pts))  # > 0 inside the part
-                o = 0
-                for (k, r_), q in zip(own, pts):
-                    margin[(ri, k)] = float(np.min(-sd[o:o + len(q)] - r_)); o += len(q)
+        new = [k for k in need if k not in axes]
+        if new:
+            # the axis of a drop and its distance to the part do not depend on R: one query per
+            # candidate for every radius (was one per radius, ~20x the queries on a tall part)
+            ax = [tip[None, :] * (1 - ts[:, None]) + np.r_[cand[k], 0.0][None, :] * ts[:, None] for k in new]
+            sd = trimesh.proximity.signed_distance(mesh, np.vstack(ax))      # > 0 inside the part
+            for j, k in enumerate(new):
+                axes[k] = (ax[j], sd[j * len(ts):(j + 1) * len(ts)])
+        R = rs[ri]; rr = r0 + (R - r0) * ts
+        for k in need:
+            ax, sd = axes[k]
+            far = np.linalg.norm(ax - tip, axis=1) - rr > p["free"]          # past the weld zone
+            margin[(ri, k)] = float(np.min(-sd[far] - rr[far])) if far.any() else None
         return [margin[(ri, k)] for k in idx]
 
     for ov in p["overhang_steps"]:
@@ -327,7 +326,7 @@ def fit_tip_ref(mesh, out, tip, p=P):
     return None
 
 
-def anchor(mesh, line, p=P, cut=True):
+def anchor(mesh, line, p=P, cut=True, out=None):
     """Tie along the whole anchor line (user: the whole seam, no gaps, it is a tie, not a support).
     Drops are fitted every fit_step along the line, interpolated every draw_step; the body is the
     union of hulls of consecutive (tip, bulb) pairs, so the contact runs along the line without a
@@ -340,7 +339,8 @@ def anchor(mesh, line, p=P, cut=True):
     L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
     at_ = lambda t: np.column_stack([np.interp(t, L, Q[:, k]) for k in range(3)])
     tf = np.linspace(0, L[-1], max(2, int(np.ceil(L[-1] / p["fit_step"])) + 1))
-    out = outline(mesh); fits = []
+    out = outline(mesh) if out is None else out
+    fits = []
     for t, tip in zip(tf, at_(tf)):
         fits.append(fit_tip(mesh, out, tip, p) if tip[2] >= p["tip_r"] else None)
     ok = [i for i, f in enumerate(fits) if f is not None]
@@ -374,10 +374,35 @@ def grid_step(mesh, budget=80000, lo=0.25, hi=1.0, layer=0.2):
     return float(np.clip(np.ceil(a / 0.05) * 0.05, lo, hi))
 
 
-def build_object(mesh, p=P, a=None, log=print, threads=None, model=False):
+MAX_LINES = 1000   # anchor lines of one object above which it is taken for a lattice or a texture
+                   # (projects: up to ~200; the desiccant core lattice: 6470, hours of fitting, 10+ GB)
+
+
+def open_below(mesh, line, n=5, drop=0.25):
+    """Whether the anchor of this line can reach the bed: straight down from some point of the
+    line (just under it) nothing of the part is hit above the bed. A ceiling of a hole or a ledge
+    over a lower ledge has the part under it: an anchor there would stand on the part, not on the
+    bed (in a lattice hundreds of such ceilings, each one fitted for seconds)."""
+    Q = np.asarray(line, float)
+    L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+    t = np.linspace(0, L[-1], n) if L[-1] > 0 else np.zeros(1)
+    pts = np.column_stack([np.interp(t, L, Q[:, k]) for k in range(3)])
+    pts = pts[pts[:, 2] > drop + 0.05]
+    if not len(pts):
+        return True                           # at the bed already
+    org = pts - [0, 0, drop]
+    hit, ray, _ = mesh.ray.intersects_location(org, np.tile([0.0, 0.0, -1.0], (len(org), 1)))
+    blocked = {int(r) for r, h in zip(ray, hit) if h[2] > 0.1}
+    return len(blocked) < len(org)
+
+
+def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None):
     """Everything for one part (bed at z=0): where the slicer's support detection sees overhangs
     (overhangs.py; model=True: the shrink model's lift instead, minutes) -> seams and intermediate
-    lines -> the raw anchor shape. Returns (body or None, [line Nx3], info dict)."""
+    lines -> the raw anchor shape. progress(share, text) is told how far it got.
+    Returns (body or None, [line Nx3], info dict); info["bodies"]: each line's own anchor or None."""
+    note = progress or (lambda *_: None)
+    note(0.0, "finding the edges that curl up")
     import time
     import trimesh
     from seam_lines import seams as find_seams, anchors as find_lines
@@ -393,17 +418,32 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False):
     s = find_seams(mesh, r["xyz"], r["lift"], a=a)
     an = find_lines(s, None, mesh, r["xyz"], r["lift"], a=a)
     lines = [np.asarray(q["pts"], float) for q in s] + [np.asarray(q["pts"], float) for q in an]
+    found = len(lines)
+    low = [q for q in lines if q[:, 2].max() <= p["min_h"]]     # 1 mm and lower: no anchor (user, 2026-12-06)
+    lines = [q for q in lines if q[:, 2].max() > p["min_h"] and open_below(mesh, q)]
+    if len(lines) > MAX_LINES:              # a lattice or a texture: every cell is an overhang
+        log(f"anchors: {len(lines)} overhang edges with a way to the bed (over {MAX_LINES}): "
+            f"a lattice or a texture, no anchors built")
+        return None, [], dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), model_s=round(time.time() - t0, 1),
+                              anchors_s=0.0, bodies=[], low=len(low), closed=found - len(low) - len(lines),
+                              too_many=len(lines))
+    out = outline(mesh)
     t1 = time.time()
+    note(0.4, f"{len(s)} edges, {len(lines)} anchors: building them")
     if threads and len(lines) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(threads) as ex:
-            bodies = list(ex.map(lambda q: anchor(mesh, q, p, cut=False)[0], lines))
+            bodies = list(ex.map(lambda q: anchor(mesh, q, p, cut=False, out=out)[0], lines))
     else:
-        bodies = [anchor(mesh, q, p, cut=False)[0] for q in lines]
+        bodies = []
+        for k, q in enumerate(lines):
+            note(0.4 + 0.55 * k / len(lines), f"building anchor {k + 1} of {len(lines)}")
+            bodies.append(anchor(mesh, q, p, cut=False, out=out)[0])
+    each = bodies                                # one per line, None where no anchor fitted
     bodies = [b for b in bodies if b is not None]
     body = (trimesh.boolean.union(bodies, engine="manifold") if len(bodies) > 1 else bodies[0]) if bodies else None
     info = dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), model_s=round(t1 - t0, 1),
-                anchors_s=round(time.time() - t1, 1))
+                anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=found - len(low) - len(lines))
     log(f"anchors: grid {a} mm, {r['nvox']} voxels, seams {len(s)}, intermediate {len(an)}, "
         f"model {info['model_s']} s, bodies {info['anchors_s']} s")
     return body, lines, info

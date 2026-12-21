@@ -7,13 +7,15 @@ minus the part slice, plus a disk lw/2+weld on the points where the anchor line 
 (the loop tip runs into the part corner = weld), clipped by the part outline seen from above
 (the anchor never sticks out past the part). Toolpath: one loop at lw/2 inside
 the section; a section narrower than two lines becomes one stroke along its long axis; the first
-layer is filled with concentric loops (adhesion). The block goes at the start of every layer,
-right after the slicer's layer change (nozzle retracted there), with its own lift, travel,
-unretract, extrusion, retract. Feature tag `; FEATURE: Anchor`.
+layer is filled with concentric loops (adhesion) and gets a brim. Each instance of an object gets
+its block right after its exclude-object start marker on the layer (its own nozzle and filament;
+no markers: the start of the layer). A block leaves the machine as it found it: position, Z,
+retraction, E mode, feedrate, acceleration. Both dialects Orca writes (Bambu `; FEATURE:`,
+others `;TYPE:`); the anchors are tagged `Anchor` in the file's own one.
 
   gcode_anchors.py <base.gcode.3mf> <part.stl> <anchors.stl> <out.gcode.3mf> --shift x y
 """
-import sys, re, io, zipfile, hashlib, argparse, warnings
+import sys, re, io, zipfile, hashlib, argparse, warnings, collections
 warnings.filterwarnings("ignore")
 import numpy as np
 import trimesh
@@ -21,6 +23,7 @@ from shapely.geometry import Polygon, MultiPolygon, LineString, Point
 from shapely.ops import unary_union
 
 LW = 0.42; H = 0.2; WELD = 0.15; RETRACT = 0.4; HOP = 0.4
+BLOCK_VOL = 1.0     # mm3 of an anchor inside another object that leaves the anchor out
 F_PRINT = 2400; F_FIRST = 1800; F_TRAVEL = 30000; F_Z = 3000; F_RETRACT = 1800
 
 
@@ -129,40 +132,114 @@ def contacts(lines, z, h=H):
     return np.array(out)
 
 
-def e_per_mm(lines):
-    """E per mm of the slicer's outer wall (flow ratio included) for layer 1 and the rest."""
-    z = 0.0; feat = ""; x = y = 0.0; r1, rn = [], []
-    z1 = min((float(l.split(":")[1]) for l in lines if l.startswith("; Z_HEIGHT:")), default=H)
-    for ln in lines:
-        if ln.startswith("; Z_HEIGHT:"):
-            z = float(ln.split(":")[1])
-        elif ln.startswith("; FEATURE:"):
-            feat = ln[10:].strip()
-        elif ln.startswith("G1"):
-            mx = re.search(r"X([-\d.]+)", ln); my = re.search(r"Y([-\d.]+)", ln); me = re.search(r"E([-\d.]+)", ln)
-            nx = float(mx.group(1)) if mx else x; ny = float(my.group(1)) if my else y
-            if feat == "Outer wall" and me and float(me.group(1)) > 0:
-                L = np.hypot(nx - x, ny - y)
-                if L > 2:
-                    (r1 if z <= z1 + 1e-6 else rn).append(float(me.group(1)) / L)
-            x, y = nx, ny
-    return float(np.median(r1 or rn)), float(np.median(rn or r1))
+
+class Dialect:
+    """Comment tags of the two G-code dialects OrcaSlicer writes: Bambu printers (`; CHANGE_LAYER`,
+    `; Z_HEIGHT:`, `; FEATURE:`, `; LINE_WIDTH:`) and every other printer (`;LAYER_CHANGE`, `;Z:`,
+    `;TYPE:`, `;WIDTH:`). The anchor tags are written in the file's own dialect."""
+
+    def __init__(self, lines):
+        self.bbl = True
+        for ln in lines:
+            if ln.startswith("; CHANGE_LAYER"):
+                break
+            if ln.startswith(";LAYER_CHANGE"):
+                self.bbl = False
+                break
+        if self.bbl:
+            self.layer, self.z, self.feat, self.width = "; CHANGE_LAYER", "; Z_HEIGHT:", "; FEATURE:", "; LINE_WIDTH:"
+        else:
+            self.layer, self.z, self.feat, self.width = ";LAYER_CHANGE", ";Z:", ";TYPE:", ";WIDTH:"
+
+    def zval(self, ln):
+        return float(ln[len(self.z):].strip())
+
+    def tag(self, name):
+        return f"; FEATURE: {name}" if self.bbl else f";TYPE:{name}"
+
+    def wtag(self, w):
+        return f"; LINE_WIDTH: {w:g}" if self.bbl else f";WIDTH:{w:g}"
 
 
-def block(z, paths, epm, first, back=()):
-    f = F_FIRST if first else F_PRINT
-    g = ["; ANCHOR_START"]
-    for P in paths:
-        g += [f"G1 Z{z + HOP:.3f} F{F_Z}", f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{F_TRAVEL}", f"G1 Z{z:.3f} F{F_Z}",
-              f"G1 E{RETRACT} F{F_RETRACT}", "; FEATURE: Anchor", f"; LINE_WIDTH: {LW}", f"G1 F{f}"]
-        for a, b in zip(P[:-1], P[1:]):
-            L = float(np.hypot(*(b - a)))
-            if L > 1e-4:
-                g.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{L * epm:.5f}")
-        g += [f"G1 E-{RETRACT} F{F_RETRACT}"]
-    g += [f"G1 Z{z + HOP:.3f} F{F_Z}", *back, "; ANCHOR_END"]   # slicer does not repeat the tag on a new layer
-    return g
+_ARG = re.compile(r"([XYZEFIJ])([-+]?[\d.]+)")
 
+
+class Machine:
+    """What the slicer believes about the machine at each line: position, feedrate, E mode,
+    retraction left in the nozzle (relative to the last extruding move), current tool and
+    acceleration line. An anchor block leaves all of it as it found it."""
+
+    def __init__(self):
+        self.x = self.y = self.z = 0.0
+        self.f = None
+        self.abs_e = False
+        self.e = 0.0
+        self.retr = 0.0
+        self.tool = 0
+        self.accel = None
+
+    def snap(self):
+        return dict(x=self.x, y=self.y, z=self.z, f=self.f, abs_e=self.abs_e, e=self.e,
+                    retr=self.retr, tool=self.tool, accel=self.accel)
+
+    def feed(self, ln):
+        """Apply one line; returns (x0, y0, x1, y1, de) for an extruding XY move, else None."""
+        c = ln.split(";", 1)[0].strip()
+        if not c:
+            return None
+        head = c.split(None, 1)[0]
+        if head in ("G0", "G1", "G2", "G3"):
+            v = dict(_ARG.findall(c))
+            x0, y0 = self.x, self.y
+            if "X" in v: self.x = float(v["X"])
+            if "Y" in v: self.y = float(v["Y"])
+            if "Z" in v: self.z = float(v["Z"])
+            if "F" in v: self.f = float(v["F"])
+            if "E" in v:
+                e = float(v["E"])
+                de = e - self.e if self.abs_e else e
+                if self.abs_e:
+                    self.e = e
+                xy = (self.x, self.y) != (x0, y0)
+                if de > 0 and xy:
+                    self.retr = 0.0
+                    return x0, y0, self.x, self.y, de
+                self.retr = max(0.0, self.retr - de)
+            return None
+        if head == "G92":
+            v = dict(_ARG.findall(c))
+            if "E" in v:
+                self.e = float(v["E"])
+        elif head == "M82":
+            self.abs_e = True
+        elif head == "M83":
+            self.abs_e = False
+        elif head == "M204":
+            self.accel = c
+        elif re.match(r"^T\d+$", head):
+            self.tool = int(head[1:])
+        return None
+
+
+def _cfg_list(lines, key):
+    """Values of `; key = a,b,c` (or `; key: ...`) from the G-code's config block, last wins."""
+    pat = re.compile(r"^; %s\s*[=:]\s*(.*)$" % re.escape(key))
+    for ln in reversed(lines):
+        m = pat.match(ln)
+        if m:
+            out = []
+            for s in m.group(1).split(","):
+                try:
+                    out.append(float(s.strip().rstrip("%")))
+                except ValueError:
+                    out.append(None)
+            return out
+    return []
+
+
+def _pick(vals, i, default):
+    v = vals[i] if 0 <= i < len(vals) else (vals[0] if vals else None)
+    return default if v is None else v
 
 
 def brim_setting(lines):
@@ -184,35 +261,13 @@ def brim_setting(lines):
     return (0.0 if cfg.get("brim_type") == "no_brim" else num("brim_width")), num("brim_object_gap")
 
 
-def first_layer_beads(lines, z1):
-    """Everything the slicer extrudes on layer 1 (part, its brim, skirt, other objects) as bead
-    polygons: the anchor brim goes only where the bed is still free."""
-    z = None; x = y = 0.0; segs = []
-    for ln in lines:
-        if ln.startswith("; Z_HEIGHT:"):
-            z = float(ln.split(":")[1])
-            if z > z1 + 1e-6:
-                break
-            continue
-        if z is None or not (ln.startswith("G1") or ln.startswith("G2") or ln.startswith("G3")):
-            continue
-        v = dict(re.findall(r"([XYEIJ])([-\d.]+)", ln.split(";")[0]))
-        nx, ny = float(v.get("X", x)), float(v.get("Y", y))
-        if float(v.get("E", 0)) > 0 and (nx, ny) != (x, y):
-            if ln[1] in "23" and ("I" in v or "J" in v):
-                cx, cy = x + float(v.get("I", 0)), y + float(v.get("J", 0))
-                a0, a1 = np.arctan2(y - cy, x - cx), np.arctan2(ny - cy, nx - cx)
-                cw = ln[1] == "2"
-                d = (a0 - a1) % (2 * np.pi) if cw else (a1 - a0) % (2 * np.pi)
-                r = np.hypot(x - cx, y - cy); n = max(2, int(r * d / 0.3) + 1)
-                t = a0 - np.linspace(0, d, n) if cw else a0 + np.linspace(0, d, n)
-                segs.append(np.column_stack([cx + r * np.cos(t), cy + r * np.sin(t)]))
-            else:
-                segs.append(np.array([[x, y], [nx, ny]]))
-        x, y = nx, ny
-    if not segs:
-        return Polygon()
-    return unary_union([LineString(q).buffer(LW / 2, 4) for q in segs])
+def _arc(x, y, nx, ny, v, cw):
+    cx, cy = x + float(v.get("I", 0)), y + float(v.get("J", 0))
+    a0, a1 = np.arctan2(y - cy, x - cx), np.arctan2(ny - cy, nx - cx)
+    d = (a0 - a1) % (2 * np.pi) if cw else (a1 - a0) % (2 * np.pi)
+    r = np.hypot(x - cx, y - cy); n = max(2, int(r * d / 0.3) + 1)
+    t = a0 - np.linspace(0, d, n) if cw else a0 + np.linspace(0, d, n)
+    return np.column_stack([cx + r * np.cos(t), cy + r * np.sin(t)])
 
 
 def brim_paths(F, busy, part, w, gap):
@@ -234,75 +289,392 @@ def brim_paths(F, busy, part, w, gap):
     return clip(out, free)
 
 
-def insert_anchors(lines, part, anc, seams, log=print, brim=None):
-    """Write the anchors into the G-code lines (list of str, no newlines) of a sliced plate.
-    part, anc: trimesh of the part and of the raw anchor shape, seams: anchor lines (Nx3); all in
-    the G-code frame, as printed (shrink compensation included). brim: (width, gap) of the anchor
-    brim, width 0 = none; None = the slicer's brim_width / brim_object_gap. Returns the new lines."""
-    global OUT, OUT_IN
-    from anchor_trees import outline
-    OUT = outline(part)
-    OUT_IN = OUT.buffer(-LW / 2 + 0.01, join_style=2)
-    e1, en = e_per_mm(lines)
-    ztops = sorted({float(l.split(":")[1]) for l in lines if l.startswith("; Z_HEIGHT:")})
-    if not ztops:
-        log("no '; Z_HEIGHT:' layer marks: anchors not written")
-        return lines
-    hs = dict(zip(ztops, np.diff([0.0] + ztops)))           # layer height = step from the layer below
-    z1 = ztops[0]
-    bw, bgap = brim_setting(lines) if brim is None else (max(0.0, float(brim[0])), max(0.0, float(brim[1])))
-    busy = first_layer_beads(lines, z1) if bw else None
-    n_brim = 0.0
-    zt = [z for z in ztops if z - hs[z] < anc.bounds[1][2]]
-    mids = [z - hs[z] / 2 for z in zt]
-    A = dict(zip(zt, sections(anc, mids))); Pp = dict(zip(zt, sections(part, mids)))
-    out, cur, stage, n_layers, total = [], None, 0, 0, 0.0
-    tag = lwt = ""
-    wipe = False
-    for ln in lines:
-        if ln.startswith("; FEATURE:"):
-            tag = ln
-        elif ln.startswith("; LINE_WIDTH:"):
-            lwt = ln
-        if ln.startswith("; WIPE_START"):
+_START = re.compile(r"^(; start printing object, unique label id:\s*(\S+)|EXCLUDE_OBJECT_START NAME=(\S+)|M486 S(\d+))")
+_STOP = re.compile(r"^(; stop printing object, unique label id:|EXCLUDE_OBJECT_END|M486 S-1)")
+_NAMED = re.compile(r"^; printing object (.*) id:(\d+) copy (\d+)\s*$")
+
+
+def scan(lines, d):
+    """One pass over the slicer's G-code. Returns
+      layers: [(z, line index of the layer's first move = fallback insertion point, machine there)]
+      occ:    [(z, line index right after an object's start marker, label, machine there)]
+      keys:   label -> (object index, copy, name) from the `; printing object` comments
+      walls:  (label, z) -> bbox of the outer and overhang walls [x0, y0, x1, y1] (label None = whole layer)
+      epm:    label -> [E/mm of outer walls on layer 1, on the rest]
+      tools:  label -> {tool: outer wall length}
+      beads:  first-layer extrusions (Nx2 polylines)"""
+    st = Machine()
+    layers, occ, keys, walls, epm, tools, beads = [], [], {}, {}, {}, {}, []
+    z = None; z1 = None; feat = ""; wipe = False; stage = 0; label = None; named = None
+    for i, ln in enumerate(lines):
+        if ln.startswith(d.feat):
+            feat = ln[len(d.feat):].strip()
+        elif ln.startswith("; WIPE_START"):
             wipe = True
         elif ln.startswith("; WIPE_END"):
             wipe = False
-        if ln.startswith("; CHANGE_LAYER"):
+        if ln.startswith(d.layer):
             stage = 1
-        elif stage == 1 and ln.startswith("; Z_HEIGHT:"):
-            cur = float(ln.split(":")[1]); stage = 2
+        elif stage == 1 and ln.startswith(d.z):
+            z = d.zval(ln); stage = 2
+            z1 = z if z1 is None else z1
         elif stage == 2 and (ln.startswith("; start printing object") or ln.startswith("M624")
-                             or (not wipe and re.match(r"^(G17|G[0-3] .*[XYZ])", ln))):
+                             or _START.match(ln) or (not wipe and re.match(r"^(G17|G[0-3] .*[XYZ])", ln))):
             # Orca writes the layer mark before the wipe of the layer below: skip it, and stay
             # outside the object's skip block (M624/M625)
             stage = 0
-            sec = A.get(cur)
-            if sec is not None:
-                first = cur <= z1 + 1e-6
-                ps = Pp.get(cur)
-                if ps is not None:
-                    sec = sec.difference(ps)
-                cp = contacts(seams, cur, hs[cur])
-                if len(cp):                      # weld: disk on the line point, into the part at most WELD
-                    wd = unary_union([Point(*q).buffer(LW / 2 + WELD, 24) for q in cp])
-                    if ps is not None:
-                        wd = wd.difference(ps.buffer(-WELD, join_style=2))
-                    sec = unary_union([sec, wd])
-                sec = sec.intersection(OUT)      # nothing past the part seen from above (user, 2026-12-06)
-                paths = clip(paths_for(sec, first, OUT_IN), OUT_IN)
-                if first and paths and bw:       # the slicer's brim knows nothing of the anchors
-                    bp = brim_paths(sec, busy, ps, bw, bgap)
-                    n_brim = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in bp)
-                    paths += bp
-                if paths:
-                    out += block(cur, paths, e1 if first else en, first, [t for t in (tag, lwt) if t])
-                    n_layers += 1
-                    total += sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in paths)
+            layers.append((z, i, st.snap()))
+        m = _NAMED.match(ln)
+        if m:
+            named = (int(m.group(2)), int(m.group(3)), m.group(1))
+        m = _START.match(ln)
+        if m:
+            label = next(g for g in m.groups()[1:] if g)
+            if named is not None:
+                keys.setdefault(label, named)
+            named = None
+            k = i + 1
+            if m.group(2) and k < len(lines) and lines[k].startswith("M624"):
+                k += 1
+            if z is not None:              # markers and M624 move nothing: the state here holds at k
+                occ.append((z, k, label, st.snap()))
+        elif _STOP.match(ln):
+            label = None
+        seg = st.feed(ln)
+        if seg is None or z is None:
+            continue
+        x0, y0, x1, y1, de = seg
+        if z <= z1 + 1e-6:
+            if ln.startswith("G2") or ln.startswith("G3"):
+                beads.append(_arc(x0, y0, x1, y1, dict(_ARG.findall(ln.split(";")[0])), ln.startswith("G2")))
+            else:
+                beads.append(np.array([[x0, y0], [x1, y1]]))
+        if feat not in ("Outer wall", "Overhang wall"):
+            continue
+        # the outline is the outer walls plus the overhang walls: where a part overhangs (the
+        # parts that need anchors) part of its outer contour is printed as overhang wall
+        if ln.startswith("G2") or ln.startswith("G3"):    # an arc bulges past its end points
+            q = _arc(x0, y0, x1, y1, dict(_ARG.findall(ln.split(";")[0])), ln.startswith("G2"))
+            ex = (q[:, 0].min(), q[:, 1].min(), q[:, 0].max(), q[:, 1].max())
+        else:
+            ex = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        for lab in (label, None):
+            b = walls.setdefault((lab, round(z, 4)), [np.inf, np.inf, -np.inf, -np.inf])
+            b[0] = min(b[0], ex[0]); b[1] = min(b[1], ex[1]); b[2] = max(b[2], ex[2]); b[3] = max(b[3], ex[3])
+        if feat != "Outer wall":
+            continue
+        L = float(np.hypot(x1 - x0, y1 - y0))
+        if L > 2:
+            epm.setdefault(label, ([], []))[0 if z <= z1 + 1e-6 else 1].append(de / L)
+        t = tools.setdefault(label, {}); t[st.tool] = t.get(st.tool, 0.0) + L
+    med = {k: (float(np.median(a or b)) if (a or b) else None, float(np.median(b or a)) if (a or b) else None)
+           for k, (a, b) in epm.items()}
+    return layers, occ, keys, walls, med, tools, beads, z1
+
+
+def block(z, paths, epm, first, st, cfg, tags, back):
+    """G-code for one anchor block: from the machine state st back to the same state."""
+    R = max(cfg["retract"], st["retr"])
+    zt = max(st["z"], z + cfg["hop"])
+    g = ["; ANCHOR_START"]
+    if st["abs_e"]:
+        g.append("M83")
+    if cfg.get("accel"):
+        g.append(f"M204 S{cfg['accel'][1 if first else 0]:g}")
+    if R - st["retr"] > 1e-6:
+        g.append(f"G1 E-{R - st['retr']:.5f} F{F_RETRACT}")
+    f = F_FIRST if first else F_PRINT
+    for P in paths:
+        g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{cfg['travel']:g}", f"G1 Z{z:.3f} F{F_Z}",
+              f"G1 E{R:.5f} F{F_RETRACT}", *tags, f"G1 F{f}"]
+        for a, b in zip(P[:-1], P[1:]):
+            L = float(np.hypot(*(b - a)))
+            if L > 1e-4:
+                g.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{L * epm:.5f}")
+        g.append(f"G1 E-{R:.5f} F{F_RETRACT}")
+    g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{st['x']:.3f} Y{st['y']:.3f} F{cfg['travel']:g}", f"G1 Z{st['z']:.3f} F{F_Z}"]
+    if R - st["retr"] > 1e-6:
+        g.append(f"G1 E{R - st['retr']:.5f} F{F_RETRACT}")
+    if st["abs_e"]:
+        g += ["M82", f"G92 E{st['e']:.5f}"]
+    if cfg.get("accel") and st["accel"]:
+        g.append(st["accel"])
+    if st["f"]:
+        g.append(f"G1 F{st['f']:g}")
+    g += [*back, "; ANCHOR_END"]          # the slicer does not repeat its tags after our block
+    return g
+
+
+class Cancelled(Exception):
+    pass
+
+
+def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None):
+    """Write the anchors into the G-code lines (list of str, no newlines) of a sliced plate.
+
+    items: one per sliced object, dict(part, body, lines[, ref, index, name]): the part and the
+    raw anchor shape (trimesh) and the anchor lines (Nx3) in the frame of the object's slices;
+    ref = dict(z, center, size) of the slice island bbox on the layer z (none: the meshes already
+    sit in the G-code frame); index, name = the object's index in the print and its name (the
+    `; printing object <name> id:<index>` comments). Each instance of the object in the
+    G-code (start marker of the exclude-object labels) gets its anchors right after its start
+    marker on every layer, so they print with its nozzle and filament; without markers the anchors
+    of all objects go at the start of the layer. brim: (width, gap) of the anchor brim, width 0 =
+    none; None = the slicer's brim_width / brim_object_gap.
+
+    Returns (new lines, stats dict)."""
+    global LW
+    from anchor_trees import outline
+    from shapely.affinity import translate
+    stats = dict(objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
+                 grams=0.0)
+    if any(ln.startswith("; ANCHOR_START") for ln in lines):
+        log("the G-code already holds anchors: left as it is")
+        return lines, stats
+    d = Dialect(lines)
+    lw = next((float(ln[len(d.width):].strip()) for i, ln in enumerate(lines) if ln.startswith(d.width)
+               and i and lines[i - 1].startswith(d.tag("Outer wall"))), None)
+    if lw:
+        LW = lw
+    layers, occ, keys, walls, epm, tools, beads, z1 = scan(lines, d)
+    if not layers:
+        log(f"no '{d.z}' layer marks: anchors not written")
+        return lines, stats
+    ztops = sorted({z for z, _, _ in layers})
+    hs = dict(zip(ztops, np.diff([0.0] + ztops)))
+    bw, bgap = brim_setting(lines) if brim is None else (max(0.0, float(brim[0])), max(0.0, float(brim[1])))
+    dens = _cfg_list(lines, "filament_density"); diam = _cfg_list(lines, "filament_diameter")
+    cfg = dict(retract=_pick(_cfg_list(lines, "retraction_length"), 0, RETRACT),
+               hop=max(_pick(_cfg_list(lines, "z_hop"), 0, HOP), 0.2),
+               travel=min(_pick(_cfg_list(lines, "travel_speed"), 0, F_TRAVEL / 60) * 60, F_TRAVEL))
+    acc = (_pick(_cfg_list(lines, "outer_wall_acceleration"), 0, None),
+           _pick(_cfg_list(lines, "initial_layer_acceleration"), 0, None))
+    if acc[0] and acc[1]:
+        cfg["accel"] = acc
+    labels = sorted({o[2] for o in occ}, key=str)
+    marked = bool(labels)
+
+    own_z = collections.defaultdict(list)       # the layers each label prints walls on
+    for lab_, z_ in walls:
+        own_z[lab_].append(z_)
+
+    def bbox(lab, z):
+        # objects may have layers of their own (variable layer height): the label's own layer
+        # nearest to z, within half a layer
+        zs = own_z.get(lab)
+        if zs:
+            zn = min(zs, key=lambda q: abs(q - z))
+            if abs(zn - z) <= 0.5 * max(hs.get(min(ztops, key=lambda q: abs(q - z)), 0.2), 0.1):
+                z = zn
+        b = walls.get((lab, round(z, 4)))
+        if b is None or not np.isfinite(b[0]):
+            return None
+        return np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), np.array([b[2] - b[0], b[3] - b[1]])
+
+    # where each object prints: (label, shift) per instance. The object's index and name (the
+    # `; printing object` comments) pick its instances, its size checks them: an index from a
+    # slice before an object was deleted points at another object
+    inst, room = [], []                      # room: every instance with its part, anchored or not
+    for n, it in enumerate(items):
+        if it.get("part") is None:
+            continue
+        ref = it.get("ref") or _ref_of(it["part"], ztops, hs)
+        if ref is None:
+            continue
+        ref = dict(ref, z=min(ztops, key=lambda z: abs(z - ref["z"])))
+        want = np.array(ref["size"]) - LW            # walls sit lw/2 inside the slice
+
+        def fits(lab):
+            bb = bbox(lab, ref["z"])
+            return bb is not None and np.all(np.abs(bb[1] - want) < max(0.3, 0.02 * want.max()))
+        pool = labels if marked else [None]
+        if keys and it.get("name") is not None:
+            pool = [lab for lab in pool if keys.get(lab, (None, None, None))[2] == it["name"]]
+        hit = [lab for lab in pool if fits(lab)]
+        if it.get("index") is not None and keys:
+            by_index = [lab for lab in hit if keys.get(lab, (None,))[0] == it["index"]]
+            hit = by_index or hit
+        here = [(n, lab, np.r_[bbox(lab, ref["z"])[0] - np.array(ref["center"]), 0.0]) for lab in hit]
+        room += here
+        if it.get("body") is not None:
+            stats["objects"] += bool(hit)
+            inst += here
+    if not inst:
+        log("no object of the G-code matched the slices")
+        return lines, stats
+    stats["instances"] = len(inst)
+
+    # an anchor that would go through another object (a part resting on or in another one: its
+    # overhang is carried by that object, not by air) is left out on that instance
+    def mids(top, bottom=0.0):
+        zt = [z for z in ztops if z - hs[z] < top and z > bottom]
+        return zt, [z - hs[z] / 2 for z in zt]
+    psec = {}
+
+    def part_at(m, z):
+        if m not in psec:
+            zt, zm = mids(items[m]["part"].bounds[1][2])
+            psec[m] = dict(zip(zt, sections(items[m]["part"], zm)))
+        return psec[m].get(z)
+    blocked = {}
+    for n, lab, sh in inst:
+        it = items[n]
+        each = it.get("bodies") or [it["body"]]
+        lo_hi = [None if b is None else (b.bounds + sh) for b in each]
+        out = set()
+        for m, lab2, sh2 in room:
+            if (m, lab2) == (n, lab):
+                continue
+            pb = items[m]["part"].bounds + sh2
+            for k, b in enumerate(each):
+                if b is None or k in out:
+                    continue
+                lo, hi = lo_hi[k]
+                if np.any(hi[:2] <= pb[0][:2] + 0.05) or np.any(lo[:2] >= pb[1][:2] - 0.05):
+                    continue
+                zt, zm = mids(min(hi[2], pb[1][2]), max(lo[2], pb[0][2]))
+                vol = 0.0
+                for z, s in zip(zt, sections(b, zm)):
+                    o = part_at(m, z)
+                    if s is not None and o is not None:
+                        vol += translate(s, sh[0], sh[1]).intersection(translate(o, sh2[0], sh2[1])).area * hs[z]
+                if vol > BLOCK_VOL:
+                    out.add(k)
+        if out:
+            blocked[(n, lab)] = out
+    if blocked:
+        log(f"{sum(map(len, blocked.values()))} anchor(s) left out: they would go through another object")
+
+    # per object (and per instance with anchors left out): sections of the anchor shape and the
+    # part on every layer, in its own frame
+    geo = {}
+    for n, lab, _ in inst:
+        it = items[n]
+        drop = blocked.get((n, lab))
+        key = (n, lab) if drop else (n, None)
+        if key in geo:
+            continue
+        if drop:
+            each = it.get("bodies") or [it["body"]]
+            keep = [k for k, b in enumerate(each) if b is not None and k not in drop]
+            if not keep:
+                geo[key] = None
+                continue
+            top = max(each[k].bounds[1][2] for k in keep)
+            zt, zm = mids(top)
+            per = [sections(each[k], zm) for k in keep]
+            A = {z: unary_union([s for s in col if s is not None]) for z, col in zip(zt, zip(*per))}
+            A = {z: (g if g is not None and not g.is_empty else None) for z, g in A.items()}
+            lns = [it["lines"][k] for k in keep] if it.get("bodies") else it["lines"]
+        else:
+            zt, zm = mids(it["body"].bounds[1][2])
+            A = dict(zip(zt, sections(it["body"], zm)))
+            lns = it["lines"]
+        if (n, None) in geo and geo[(n, None)] is not None:
+            P, out = geo[(n, None)]["P"], geo[(n, None)]["out"]
+        else:
+            zp, zpm = mids(it["body"].bounds[1][2])
+            P, out = dict(zip(zp, sections(it["part"], zpm))), outline(it["part"])
+        geo[key] = dict(A=A, P=P, out=out, lines=lns)
+    inst = [(n, lab, sh) for n, lab, sh in inst if geo[(n, lab) if (n, lab) in blocked else (n, None)] is not None]
+    stats["instances"] = len(inst)
+    stats["anchors"] = sum(len(geo[(n, lab) if (n, lab) in blocked else (n, None)]["lines"]) for n, lab, _ in inst)
+    stats["left_out"] = sum(map(len, blocked.values()))
+    if not inst:
+        log("every anchor would go through another object: none written")
+        return lines, stats
+    # where each anchor block goes: the instance's first block on the layer printed with the
+    # tool of its outer walls (else its first block); without markers the start of the layer
+    at = {}
+    if marked:
+        first_occ = {}
+        for z, i, lab, st in occ:
+            key = (lab, round(z, 4))
+            main = max(tools.get(lab, {0: 1.0}).items(), key=lambda kv: kv[1])[0]
+            if key not in first_occ or (first_occ[key][2]["tool"] != main and st["tool"] == main):
+                first_occ[key] = (z, i, st)
+    busy = unary_union([LineString(q).buffer(LW / 2, 4) for q in beads]) if beads and bw else Polygon()
+    jobs = []
+    gkey = {(n, lab): ((n, lab) if (n, lab) in blocked else (n, None)) for n, lab, _ in inst}
+    for n, lab, sh in inst:
+        for z in sorted(geo[gkey[(n, lab)]]["A"]):
+            if marked:
+                o = first_occ.get((lab, round(z, 4)))
+                if o is None:
+                    continue
+                jobs.append((o[1], z, n, lab, sh, o[2]))
+            else:
+                L = next(((i, st) for zz, i, st in layers if abs(zz - z) < 1e-6), None)
+                if L is not None:
+                    jobs.append((L[0], z, n, lab, sh, L[1]))
+    jobs.sort(key=lambda j: (j[0], j[2]))
+    blocks = {}
+    nz = len({j[1] for j in jobs}) or 1
+    seen_z = set()
+    for i, z, n, lab, sh, st in jobs:
+        if cancelled and cancelled():
+            raise Cancelled()
+        if z not in seen_z:
+            seen_z.add(z)
+            if progress:
+                progress(len(seen_z) / nz, f"writing anchors: layer {len(seen_z)} of {nz}")
+        it, g = items[n], geo[gkey[(n, lab)]]
+        sec = g["A"].get(z)
+        if sec is None:
+            continue
+        sec = translate(sec, sh[0], sh[1])
+        ps = g["P"].get(z)
+        ps = translate(ps, sh[0], sh[1]) if ps is not None else None
+        out_ = translate(g["out"], sh[0], sh[1])
+        out_in = out_.buffer(-LW / 2 + 0.01, join_style=2)
+        first = z <= z1 + 1e-6
+        if ps is not None:
+            sec = sec.difference(ps)
+        cp = contacts([q + sh for q in g["lines"]], z, hs[z])
+        if len(cp):                      # weld: disk on the line point, into the part at most WELD
+            wd = unary_union([Point(*q).buffer(LW / 2 + WELD, 24) for q in cp])
+            if ps is not None:
+                wd = wd.difference(ps.buffer(-WELD, join_style=2))
+            sec = unary_union([sec, wd])
+        sec = sec.intersection(out_)     # nothing past the part seen from above (user, 2026-12-06)
+        paths = clip(paths_for(sec, first, out_in), out_in)
+        nb = 0.0
+        if first and paths and bw:       # the slicer's brim knows nothing of the anchors
+            bp = brim_paths(sec, busy, ps, bw, bgap)
+            nb = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in bp)
+            paths += bp
+            busy = unary_union([busy] + [LineString(P).buffer(LW / 2, 4) for P in paths])
+        if not paths:
+            continue
+        lm = epm.get(lab) or epm.get(None) or next(iter(epm.values()), None)
+        if lm is None or lm[0] is None:
+            log("no outer wall to take the flow from: anchors not written")
+            return lines, dict(stats, objects=0, instances=0)
+        e = lm[0] if first else lm[1]
+        tags = [d.tag("Anchor"), d.wtag(LW)]
+        back = [t for t in (_tag_at(lines, i, d.feat), _tag_at(lines, i, d.width)) if t]
+        blocks.setdefault(i, []).extend(block(z, paths, e, first, st, cfg, tags, back))
+        L = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in paths)
+        stats["blocks"] += 1; stats["length"] += L; stats["brim"] += nb; stats["filament"] += L * e
+        r = _pick(diam, st["tool"], 1.75) / 2
+        stats["grams"] += L * e * np.pi * r * r * _pick(dens, st["tool"], 1.24) / 1000
+    out = []
+    for i, ln in enumerate(lines):
+        if i in blocks:
+            out += blocks[i]
         out.append(ln)
-    log(f"anchor layers {n_layers}, anchor extrusion {total / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {n_brim / 1000:.2f} m), "
-        f"E/mm first {e1:.5f} rest {en:.5f}")
-    return out
+    log(f"anchors: {stats['objects']} object(s), {stats['instances']} instance(s), {stats['blocks']} blocks, "
+        f"{stats['length'] / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {stats['brim'] / 1000:.2f} m), "
+        f"{stats['grams']:.2f} g")
+    return out, stats
+
+
+def _tag_at(lines, i, prefix):
+    """The last `prefix` tag before line i (the slicer's current feature or width there)."""
+    for k in range(i - 1, -1, -1):
+        if lines[k].startswith(prefix):
+            return lines[k]
+    return None
 
 
 def shrink_xy(cfg_value, part, *rest_meshes, seams=()):
@@ -315,6 +687,19 @@ def shrink_xy(cfg_value, part, *rest_meshes, seams=()):
     for m in (part, *rest_meshes):
         m.apply_transform(M)
     return [np.column_stack([c[:2] + (q[:, :2] - c[:2]) * k, q[:, 2]]) for q in seams], k
+
+
+def _ref_of(part, ztops, hs):
+    """ref for a part that already sits in the G-code frame: its section a quarter of the way up."""
+    zs = [z for z in ztops if z < part.bounds[1][2]]
+    if not zs:
+        return None
+    z = zs[len(zs) // 4]
+    s = sections(part, [z - hs[z] / 2])[0]
+    if s is None:
+        return None
+    x0, y0, x1, y1 = s.bounds
+    return dict(z=z, center=[(x0 + x1) / 2, (y0 + y1) / 2], size=[x1 - x0, y1 - y0])
 
 
 def main():
@@ -334,7 +719,8 @@ def main():
     print(f"xy scale {k:.6f} (filament_shrink)")
     zi = zipfile.ZipFile(a.src)
     gname = "Metadata/plate_1.gcode"
-    out = insert_anchors(zi.read(gname).decode("utf-8").splitlines(), part, anc, seams)
+    lines = zi.read(gname).decode("utf-8").splitlines()
+    out, _ = anchor_gcode(lines, [dict(part=part, body=anc, lines=seams, index=None)])
     g = ("\n".join(out) + "\n").encode()
     zo = zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED)
     for it in zi.infolist():

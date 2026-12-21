@@ -9,32 +9,40 @@ the G-code as their own line type, `Anchor`, so the model and the 3MF stay untou
 
 ![Anchors in the preview](docs/img/anchors-preview.png)
 
+While it works, a small panel under the 3D view shows the step and the progress; at the end it
+shows the result (how many anchors, their length and weight) and hides itself, and a
+notification repeats it.
+
+![Progress and result](docs/img/anchors-progress.png)
+
 ## Requirements
 
-- OrcaSlicer 2.5 with plugin support (tested on 2.5.3).
-- Python dependencies (numpy, scipy, shapely, trimesh, networkx, manifold3d, rtree) are
-  installed by OrcaSlicer when it loads the plugin.
+OrcaSlicer 2.5 or newer (tested on 2.5.3 and 2.5.4). OrcaSlicer installs the plugin's Python
+packages (numpy, scipy, shapely, trimesh, networkx, manifold3d, rtree) itself when it loads the
+plugin the first time; that needs the internet once and takes about half a minute, and a slice
+started before it is done goes without the anchors.
 
 ## Install
 
-Build the wheel and put it into OrcaSlicer's plugin folder:
+From Orca Cloud: subscribe to [Curl Anchors](__ORCA_CLOUD_URL__), sign in to OrcaSlicer with the
+same account, File -> Plugins -> activate Curl Anchors, then step 3 below.
 
-    python3 build.py --install
+From a file:
 
-Restart OrcaSlicer. Or build it with `python3 build.py` and install `dist/*.whl` through
-Plugins -> Install plugin.
+1. Download `curl_anchors.whl` from the
+   [latest release](https://github.com/akaspin/orca-curl-anchors/releases/latest).
+2. In OrcaSlicer: **File -> Plugins -> Install local plugin**, pick `curl_anchors.whl`.
+3. Process settings, **Others** tab, **Slicing Pipeline Plugin -> Add plugin -> Curl Anchors**.
 
-## Use
+Slice: the panel under the 3D view shows the progress and the result. To turn the plugin off,
+remove it from the process again, or untick Anchors in its settings.
 
-In the process settings, Others tab, add **Curl Anchors** to `slicing_pipeline_plugin`. Slice as
-usual: the anchors show in the preview as the `Anchor` line type.
-
-The plugin runs in the OrcaSlicer window only; the command-line slicer does not call plugins.
-If the plugin fails to load, OrcaSlicer slices without it and says so only in its log.
+Building from the source: `python3 build.py` (the wheel goes to `dist/`), `python3 build.py --install`
+puts it straight into OrcaSlicer's plugin folder (close OrcaSlicer first).
 
 ## Settings
 
-Plugins -> curl_anchors -> Config, or Configure in the process's Plugin Configuration section:
+File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin Configuration section:
 
 ![Settings](docs/img/anchors-settings.png)
 
@@ -44,7 +52,8 @@ Plugins -> curl_anchors -> Config, or Configure in the process's Plugin Configur
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part |
 
-The part's own brim is OrcaSlicer's usual setting and works as before.
+The part's own brim is OrcaSlicer's usual setting and works as before. Retraction, z-hop, travel
+speed and accelerations of the anchors come from the printer and process profiles.
 
 ## How it works
 
@@ -52,19 +61,40 @@ Two steps of the slicing pipeline:
 
 1. After slicing (`posSlice`), per object: the mesh goes through the slicer's overhang
    detection layer by layer, the curling edges are turned into seams with intermediate lines
-   between them, and the anchor shape is built and checked against the object's slices. This
-   takes seconds and is cached by geometry.
+   between them, and the anchor shape is built and checked against the object's slices. An edge
+   with the part under it (the ceiling of a hole, a ledge over a lower ledge) or 1 mm high or
+   lower gets no anchor; an object with over 1000 edges left is taken for a lattice or a texture
+   and gets none. This takes seconds to a few minutes per object and is cached by geometry.
 2. After the G-code is written (`psGCodePostProcess`), the anchors go in layer by layer: one
-   loop or one stroke per layer, with their own travel and retraction, and the brim on the
-   first layer. On Bambu printers OrcaSlicer re-reads the edited file, so the preview shows it.
+   loop or one stroke per layer, and the brim on the first layer. Each copy of each object gets
+   its anchors right where the printer starts that object on the layer, so they print with the
+   object's own nozzle and filament (an ABS part next to a TPU one gets ABS anchors), and
+   skipping the object on the printer skips its anchors too. An anchor block has its own travel
+   and retraction and leaves the printer where it found it.
 
 An anchor meets the edge with its tip only and does not reach past the part's outline from
-above.
+above. A part that rests on or in another part is carried by it: parts of one object are
+checked together, and an anchor that would run into another object on the plate is left out.
+Where the tip is welded to the edge it leaves a small scar on the part.
+
+On Bambu Lab printers OrcaSlicer runs the second step right after slicing on the file the preview
+shows, so the anchors are in the preview. On other printers OrcaSlicer runs it when the G-code is
+exported: the file has the anchors, the preview does not show them. Both G-code dialects
+OrcaSlicer writes are supported.
+
+OrcaSlicer keeps the print time and filament it estimated before the plugin, so they leave the
+anchors out; the panel and the notification give the anchors' share.
+
+The plugin runs in the OrcaSlicer window only; the command-line slicer does not call plugins.
 
 ## Works with
 
 [Even Speed](https://github.com/akaspin/orca-even-speed): list Curl Anchors first, Even Speed
 second, so that the speed analysis sees the anchors.
+
+## Tests
+
+    python3 -m pytest tests
 
 ## License
 
