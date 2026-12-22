@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.2"
+# version = "0.2.3"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees

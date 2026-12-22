@@ -40,11 +40,12 @@ def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0,
     tree = cKDTree(xyz) if lift is not None else None
     out = []
     for c in edge_chains.chains(mesh):
-        P = np.asarray(c["pts"]); ok = []; geo = []
+        P = np.asarray(c["pts"]); ok = []; geo = []; under = []
         for i in range(len(P) - 1):
             n1, n2 = (np.asarray(v) for v in c["fn"][i])
             dv = P[i + 1] - P[i]; rising = np.degrees(np.arctan2(abs(dv[2]), np.linalg.norm(dv[:2]))) >= flat_deg
             flat_face = min(n1[2], n2[2]) <= steep_nz  # near-horizontal overhang: its flat edges hold it
+            under.append(flat_face)
             g = c["cx"][i] and min(n1[2], n2[2]) <= down and max(P[i, 2], P[i + 1, 2]) >= zbed
             geo.append(g)  # geometry only: the run may be extended down to the bed along it
             if not (g and (rising or flat_face)):
@@ -65,8 +66,9 @@ def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0,
                 pts = P[i:j + 2]
                 lo, hi = pts[pts[:, 2].argmin()], pts[pts[:, 2].argmax()]
                 if np.degrees(np.arctan2(hi[2] - lo[2], np.linalg.norm((hi - lo)[:2]) + 1e-9)) >= flat_deg:
-                    # a vertical always starts at the base: the bed or material going down to it
-                    if lo[2] > zbed + 0.5 and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
+                    # a vertical always starts at the base: the bed or material going down to it. A rounded
+                    # underside that hangs (its bottom is near-horizontal) is a ledge: the anchor stands on the bed
+                    if lo[2] > zbed + 0.5 and not any(under[i:j + 1]) and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
                         i = j + 1; continue
                     if hi[2] - lo[2] < min_h + 0.05:  # 1 mm and lower: too low
                         i = j + 1; continue  # too low an anchor: none
