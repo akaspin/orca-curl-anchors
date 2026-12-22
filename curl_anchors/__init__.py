@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.3"
+# version = "0.2.4"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -33,7 +33,7 @@ A panel under the 3D view shows the work and then the result, a notification rep
 slicing.
 
 Packed as one wheel (Orca refuses a plugin folder holding both a .py and a .whl): this file is
-the package `curl_anchors`, the algorithm modules (anchor_trees, seam_lines,
+the package `curl_anchors`, the algorithm modules (anchor_trees, seam_lines, keels,
 gcode_anchors, overhangs, edge_chains) sit in its `core/` folder and import one
 another as top-level modules.
 """
@@ -87,6 +87,7 @@ def _no_foreign_files():
         sys.path[:] = old_path
 
 _DEFAULTS = {"enabled": True,
+             "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
              "brim_gap": 0.1}         # mm between that brim and the anchor / the part
 # The plugin's own settings page in Orca's plugin dialogs (instead of the raw JSON editor). Orca
@@ -116,6 +117,9 @@ _CONFIG_UI = """
 <div class="row"><label for="enabled">Anchors</label>
   <span><input type="checkbox" id="enabled"></span>
   <span class="hint">write anti-curl anchors under the overhanging edges</span></div>
+<div class="row"><label for="spacing">Anchor spacing</label>
+  <span><input type="number" id="spacing" min="0" max="200" step="1"><span class="unit">mm</span></span>
+  <span class="hint">an anchor at least this often between the ends of an edge; 0 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
 <div class="row"><label for="brim_width">Anchor brim width</label>
   <span><input type="number" id="brim_width" min="0" max="30" step="0.5"><span class="unit">mm</span></span>
   <span class="hint">brim around each anchor base on the first layer; 0 = no brim</span></div>
@@ -132,7 +136,7 @@ _CONFIG_UI = """
   var saved = {};
   function read() {
     var c = { enabled: $("enabled").checked };
-    ["brim_width", "brim_gap"].forEach(function (k) {
+    ["spacing", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
       c[k] = isFinite(v) && v >= 0 ? v : DEF[k];
     });
@@ -142,7 +146,8 @@ _CONFIG_UI = """
   function refresh() {
     var ctx = window.orca.getContext() || {};
     var ro = ctx.readOnly === true;
-    ["enabled", "brim_width", "brim_gap"].forEach(function (k) { $(k).disabled = ro; });
+    ["enabled", "spacing", "brim_width", "brim_gap"].forEach(function (k) { $(k).disabled = ro; });
+    $("spacing").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
     $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
     $("save").disabled = ro || !dirty();
@@ -151,12 +156,13 @@ _CONFIG_UI = """
   function show(cfg) {
     var c = Object.assign({}, DEF, cfg || {});
     $("enabled").checked = c.enabled !== false;
+    $("spacing").value = c.spacing;
     $("brim_width").value = c.brim_width;
     $("brim_gap").value = c.brim_gap;
     saved = read();
     refresh();
   }
-  ["enabled", "brim_width", "brim_gap"].forEach(function (k) {
+  ["enabled", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
     $(k).addEventListener("input", refresh);
     $(k).addEventListener("change", refresh);
   });
@@ -271,6 +277,35 @@ def _cfg(self):
     return {**_DEFAULTS, **(c if isinstance(c, dict) else {})}
 
 
+# 10 mm holds ABS (printed). The other plastics by the slicer's own measure of warping: the length at which a
+# part of them curls as much as one of ABS, 100 mm (OrcaSlicer MaterialType.cpp, thermal length: PLA 200,
+# PC 40, TPU 1000). Its table gives 200 to plastics it has no figure for: those keep 10 mm.
+SPACING_MIN = 5.0
+SPACING = {"PLA": 20.0, "PLA-CF": 20.0, "PLA-AERO": 20.0, "PC": 5.0, "PC-PBT": 5.0, "PC-ABS": 8.0, "PC-CF": 8.0,
+           "TPU": 100.0, "TPU-AMS": 100.0, "FLEX": 100.0, "TPS": 100.0}
+
+
+def _spacing(ctx, obj, cfg):
+    """(mm, the filaments it was taken for): the setting, or the smallest one of the object's filaments."""
+    try:
+        v = float(cfg.get("spacing") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v > 0:
+        return max(SPACING_MIN / 2, v), ""
+    try:
+        types = [t.strip().strip('"').upper() for t in re.split("[;,]", str(ctx.config_value("filament_type")))]
+    except Exception:
+        return 10.0, ""
+    try:
+        used = {int(float(r.config_value("wall_filament"))) for r in list(obj.layers())[0].regions()}
+        types = [types[i - 1] for i in used if 0 < i <= len(types)] or types
+    except Exception:
+        pass                                    # all filaments of the project
+    v, t = min((SPACING.get(t, 10.0), t) for t in types)
+    return v, t
+
+
 def _object_mesh(obj):
     """Model parts of a PrintObject through its trafo (object -> print), as one trimesh."""
     import numpy as np
@@ -351,11 +386,11 @@ def _has_supports(obj):
     return str(v).strip().lower() not in ("0", "false")
 
 
-def _reserve(it, obj, brim=0.0):
+def _reserve(it, obj):
     """lslices (what the support step reads) = the object + its anchors, on each layer also what an anchor
-    covers above it: no support grows under an anchor. On the first layer `brim` mm around the anchors stay
-    free for their brim. The region slices stay as they were. Returns the
-    number of layers changed."""
+    covers above it: no support grows under an anchor. The anchors' brim is not in it: a support that may not
+    stand on it starts a layer gap above, on nothing; the brim fills what the supports leave free. The region
+    slices stay as they were. Returns the number of layers changed."""
     import numpy as np
     import gcode_anchors as G
     from anchor_trees import outline
@@ -373,9 +408,6 @@ def _reserve(it, obj, brim=0.0):
             above = s if above is None else unary_union([above, s])
         if above is None or not L.regions():
             continue
-        room = above
-        if brim and L is layers[0] and s is not None:
-            room = unary_union([above, s.buffer(brim, 8)])
         own = [Polygon(np.array(e.contour.as_array(), float) * k,
                        [np.array(h.as_array(), float) * k for h in e.holes]).buffer(0) for e in L.lslices()]
         r0 = L.regions()[0]
@@ -385,7 +417,7 @@ def _reserve(it, obj, brim=0.0):
             c.thickness, c.bridge_angle, c.extra_perimeters = q.thickness, q.bridge_angle, q.extra_perimeters
             keep.append(c)
         r0.slices.set([orca.host.ExPolygon(ring(p.exterior), [ring(h) for h in p.interiors])
-                       for p in G.polys(unary_union(own + [room])) if p.area > .01], orca.host.SurfaceType.stInternal)
+                       for p in G.polys(unary_union(own + [above])) if p.area > .01], orca.host.SurfaceType.stInternal)
         L.make_slices()
         r0.slices.set(keep)
         n += 1
@@ -461,11 +493,12 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         ref = _align_to_slices(obj, mesh)
         if ref is None:
             return orca.ExecutionResult.skipped("Curl Anchors: no slices to align to")
-        key = _geo_key(mesh)
+        gap, plastic = _spacing(ctx, obj, cfg)
+        key = f"{_geo_key(mesh)}-{gap:g}"
         t = time.time()
         if key not in _CACHE:
             with contextlib.redirect_stdout(io.StringIO()):             # the fit prints per point
-                body, lines, info = anchor_trees.build_object(mesh, log=lambda *_: None, progress=note)
+                body, lines, info = anchor_trees.build_object(mesh, {**anchor_trees.P, "spacing": gap}, log=lambda *_: None, progress=note)
             _CACHE[key] = (body, lines, info)
         body, lines, info = _CACHE[key]
         try:
@@ -477,9 +510,9 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
                                        anchors=len(lines), too_many=info.get("too_many", 0))
         note(1.0, f"{len(lines)} anchors")
         return orca.ExecutionResult.success(
-            f"Curl Anchors: object {obj.id()}: seams {info['seams']}, intermediate {info['lines']}, "
+            f"Curl Anchors: object {obj.id()}: seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
             f"lower than 1 mm {info.get('low', 0)}, with no way to the bed {info.get('closed', 0)}, "
-            f"grid {info['grid']} mm, {time.time() - t:.1f} s")
+            f"spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm, {time.time() - t:.1f} s")
 
     def _before_supports(self, obj, cfg):
         """Walls and infill are done, supports are next: show them the anchors as part of the object, so
@@ -488,7 +521,7 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         if not it or it["body"] is None or not _has_supports(obj):
             return orca.ExecutionResult.success()
         self._held.add(obj.id())
-        n = _reserve(it, obj, cfg["brim_gap"] + cfg["brim_width"] if cfg["brim_width"] > 0 else 0.0)
+        n = _reserve(it, obj)
         return orca.ExecutionResult.success(f"Curl Anchors: supports keep clear of the anchors on {n} layers")
 
     def _after_supports(self, obj):

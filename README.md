@@ -3,7 +3,8 @@
 An OrcaSlicer plugin against corner and edge curl on materials that shrink (ABS, ASA, PC, nylon).
 
 Shrinkage lifts the edges that hang over the bed. The plugin finds those edges where the slicer's
-own support detection sees overhangs. Under each one it prints a thin drop-shaped tie: the tip
+own support detection sees overhangs; a smooth round underside, such as a lying cylinder, gets them
+along its lowest line. Under each one it prints a thin drop-shaped tie: the tip
 on the part's edge, the bulb on the bed, with a brim around the bulb. The ties go straight into
 the G-code as their own line type, `Anchor`, so the model and the 3MF stay untouched.
 
@@ -49,6 +50,7 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Setting | Default | Meaning |
 |---|---|---|
 | Anchors | on | write the anchors |
+| Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 10 mm for ABS, ASA, PETG and nylon, 8 for PC-ABS, 5 for PC, 20 for PLA, 100 for TPU |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part |
 
@@ -91,11 +93,14 @@ The plugin runs in the OrcaSlicer window only; the command-line slicer does not 
 
 [Even Speed](https://github.com/akaspin/orca-even-speed): list Curl Anchors first, Even Speed
 second, so that the speed analysis sees the anchors.
+[Even Time](https://github.com/akaspin/orca-even-time) comes last.
 
 ## Supports
 
 Anchors and supports work together. The plugin places the anchors first, then OrcaSlicer builds its
-supports, normal or tree, around them.
+supports around them, normal or tree, any style, with or without interface layers. On the first layer the
+supports stand on the bed and the anchors' brim fills what they leave free. The supports or their interface may be of
+another filament: the anchors keep the filament of the part's walls.
 
 If supports are switched on or changed after slicing, OrcaSlicer redoes only the supports, and they do
 not know about the anchors. The plugin then cuts them out around the anchors and says so in the

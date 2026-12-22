@@ -36,6 +36,7 @@ P = dict(
     overhang=0.0,       # how far the bulb may stick out of the top-view outline, mm
     overhang_steps=(0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0),
     gap_steps=(0.35, 0.2, 0.1),
+    spacing=10.0,       # widest gap between neighbouring lines of an edge, mm (ABS; the plugin sets it by filament)
     fit_step=1.5,       # drops fitted every 1.5 mm along the line, mm
 )
 
@@ -405,6 +406,7 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     note(0.0, "finding the edges that curl up")
     import time
     import trimesh
+    from keels import keels as find_keels
     from seam_lines import seams as find_seams, anchors as find_lines
     t0 = time.time()
     a = a or grid_step(mesh)
@@ -416,20 +418,22 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
         xyz, lift = overhangs.points(mesh)
         r = dict(xyz=xyz, lift=lift, nvox=0)
     s = find_seams(mesh, r["xyz"], r["lift"], a=a)
-    an = find_lines(s, None, mesh, r["xyz"], r["lift"], a=a)
+    an = find_lines(s, p["spacing"], mesh, r["xyz"], r["lift"], a=a)
     lines = [np.asarray(q["pts"], float) for q in s] + [np.asarray(q["pts"], float) for q in an]
+    ke = [np.asarray(q["pts"], float) for q in find_keels(mesh, lines, min_h=p["min_h"])]
+    lines += ke                                                 # smooth undersides: no edge to run a seam along
     found = len(lines)
     low = [q for q in lines if q[:, 2].max() <= p["min_h"]]     # 1 mm and lower: no anchor (user, 2026-12-06)
     lines = [q for q in lines if q[:, 2].max() > p["min_h"] and open_below(mesh, q)]
     if len(lines) > MAX_LINES:              # a lattice or a texture: every cell is an overhang
         log(f"anchors: {len(lines)} overhang edges with a way to the bed (over {MAX_LINES}): "
             f"a lattice or a texture, no anchors built")
-        return None, [], dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), model_s=round(time.time() - t0, 1),
+        return None, [], dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), keels=len(ke), model_s=round(time.time() - t0, 1),
                               anchors_s=0.0, bodies=[], low=len(low), closed=found - len(low) - len(lines),
                               too_many=len(lines))
     out = outline(mesh)
     t1 = time.time()
-    note(0.4, f"{len(s)} edges, {len(lines)} anchors: building them")
+    note(0.4, f"{len(s) + len(ke)} edges, {len(lines)} anchors: building them")
     if threads and len(lines) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(threads) as ex:
@@ -442,9 +446,9 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     each = bodies                                # one per line, None where no anchor fitted
     bodies = [b for b in bodies if b is not None]
     body = (trimesh.boolean.union(bodies, engine="manifold") if len(bodies) > 1 else bodies[0]) if bodies else None
-    info = dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), model_s=round(t1 - t0, 1),
+    info = dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), keels=len(ke), model_s=round(t1 - t0, 1),
                 anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=found - len(low) - len(lines))
-    log(f"anchors: grid {a} mm, {r['nvox']} voxels, seams {len(s)}, intermediate {len(an)}, "
+    log(f"anchors: grid {a} mm, {r['nvox']} voxels, seams {len(s)}, intermediate {len(an)}, lowest lines {len(ke)}, "
         f"model {info['model_s']} s, bodies {info['anchors_s']} s")
     return body, lines, info
 
