@@ -147,6 +147,26 @@ def _round_corners(q, Lq, brk, min_turn=45.0, seg_turn=1.0, near=1.5):
     return out
 
 
+class _Surface:
+    """trimesh's closest point on a mesh, one point at a time and with the same point. trimesh builds the search tree
+    of all vertices again for every call, and a line takes a call per 0.15 mm."""
+
+    def __init__(self, mesh):
+        self.rtree = mesh.triangles_tree; self.tri = np.asarray(mesh.triangles); self.nrm = np.asarray(mesh.face_normals)
+        self.tree = cKDTree(np.asarray(mesh.vertices)[mesh.referenced_vertices])
+
+    def on_surface(self, pts):
+        import trimesh
+        P = np.asarray(pts, float)[0]; r = self.tree.query(P)[0] + trimesh.constants.tol.merge
+        c = np.fromiter(self.rtree.intersection(np.r_[P - r, P + r]), int)
+        q = trimesh.triangles.closest_point(self.tri[c], np.tile(P, (len(c), 1))); w = P - q; d = (w * w).sum(1)
+        i = d.argsort()[:2] if len(d) > 1 else np.array([0, 0]); k = 0; m = trimesh.constants.tol.merge
+        if np.ptp(d[i]) < m and (np.abs(d[i]) > m).all():         # on an edge: the face that looks at the point more
+            k = int((self.nrm[c[i]] * w[i] / d[i][:, None] ** 0.5).sum(1).argmax())
+        i = i[k:k + 1]
+        return q[i], d[i] ** 0.5, c[i]
+
+
 def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
     """Line on the surface from base point Q up to the end of the incline: the line of steepest
     rise (lines of steepest rise never cross); where the surface is flatter than `flat_deg` the
@@ -164,6 +184,9 @@ def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
         if ln < 1e-9:
             break
         g /= ln
+        if len(path) > 1 and g @ prev < -0.5:                     # over the crest of an arch the rise points back: this
+            path = path[:int(np.argmax([q[2] for q in path])) + 1]        # is the end, or it goes to and fro over it
+            break
         c, d, t = pq.on_surface((p + h * g)[None])
         if np.linalg.norm(c[0] - p) < 0.3 * h:
             break  # stuck at the boundary
@@ -172,6 +195,31 @@ def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
         if off:
             break
     return np.array(path) if len(path) > 1 else None
+
+
+def _fine(v, f, a, many=1_000_000):
+    """Mesh with no edge longer than `a`: (vertices, faces, source face of each). Splitting a face in four, as trimesh
+    does, turns the long slivers of a large flat part into tens of millions of faces (938 faces of a 190 x 482 mm part:
+    20 million, the slice never ended); there the slivers are cut across."""
+    import trimesh
+    v = np.asarray(v, float); f = np.asarray(f)
+    long = np.linalg.norm(v[f] - v[np.roll(f, -1, axis=1)], axis=2).max(1)
+    if (4.0 ** np.ceil(np.log2(np.maximum(long / a, 1.0)))).sum() < many:
+        return trimesh.remesh.subdivide_to_size(v, f, max_edge=a, max_iter=12, return_index=True)
+    t = v[f]; ix = np.arange(len(f)); done = []
+    while len(t):
+        e = np.linalg.norm(t - np.roll(t, -1, axis=1), axis=2); ok = e.max(1) <= a       # edge k: corners k, k+1
+        done.append((t[ok], ix[ok])); t, e, ix = t[~ok], e[~ok], ix[~ok]
+        thin = e.min(1) < e.max(1) / 2; k = np.where(thin, e.argmin(1), e.argmax(1)); r = np.arange(len(t))
+        p, q, w = t[r, k], t[r, (k + 1) % 3], t[r, (k + 2) % 3]; half = ~thin
+        m = (p + q)[half] / 2; new = [np.stack([p[half], m, w[half]], 1), np.stack([m, q[half], w[half]], 1)]
+        p, q, w = p[thin], q[thin], w[thin]                      # a sliver: a piece as deep as it is wide off its base
+        c = (np.maximum(e.min(1), 0.7 * a) / e.max(1))[thin][:, None].clip(max=0.5); u, z = p + c * (w - p), q + c * (w - q)
+        new += [np.stack([p, q, z], 1), np.stack([p, z, u], 1), np.stack([u, z, w], 1)]
+        t = np.concatenate(new); ix = np.concatenate([ix[half]] * 2 + [ix[thin]] * 3)
+    t = np.concatenate([d[0] for d in done]); ix = np.concatenate([d[1] for d in done])
+    v, inv = np.unique(t.reshape(-1, 3), axis=0, return_inverse=True)
+    return v, inv.reshape(-1, 3), ix
 
 
 def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0, steep_nz=-0.866, min_h=1.0, dense=None):
@@ -190,7 +238,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
     # surfaces and their edges on the ORIGINAL mesh (the fine one has T-junctions that cut both
     # connectivity and edge neighbours); the fine mesh only carries the lift check and the lines
     solid = mesh.copy(); solid.merge_vertices(); o = solid
-    v, f, ix = trimesh.remesh.subdivide_to_size(o.vertices, o.faces, max_edge=a, max_iter=12, return_index=True)
+    v, f, ix = _fine(o.vertices, o.faces, a)
     m = trimesh.Trimesh(v, f, process=False)
     oz = o.vertices[o.faces][:, :, 2]
     dn = (o.face_normals[:, 2] <= down) & (oz.max(1) >= zbed)
@@ -266,7 +314,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         bb = bb[np.degrees(np.arctan2(np.abs(dvb[:, 2]), np.linalg.norm(dvb[:, :2], axis=1))) < flat_deg]
         bases = [q for q in _join([V[b] for b in bb]) if len(q) > 1]
         feet = np.array([min(s["pts"], key=lambda p: p[2]) for s in (seam_list or [])]).reshape(-1, 3)
-        pq = trimesh.proximity.ProximityQuery(sub); cuts = []; tags = []
+        pq = _Surface(sub); cuts = []; tags = []
         for bi, q in enumerate(bases):
             Lq = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
             if Lq[-1] < a:
