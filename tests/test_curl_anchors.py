@@ -219,3 +219,84 @@ def test_arc_walls_count_their_bulge():
     walls = G.scan(lines, G.Dialect(lines))[3]
     b = walls[(None, 0.2)]
     assert b[2] == pytest.approx(15.0, abs=0.05) and b[1] == pytest.approx(10.0) and b[3] == pytest.approx(20.0)
+
+
+def _with_support(abs_e, body):
+    """The plate of make_gcode with support lines on layer 2; body(d): the moves, relative E."""
+    lines = make_gcode([(0, "Part", 0, 50, 50, 10)], abs_e=abs_e)
+    k = [i for i, ln in enumerate(lines) if ln.startswith("; stop printing object")][1]
+    if abs_e:
+        m = G.Machine()
+        for ln in lines[:k]:
+            m.feed(ln)
+        e, out = m.e, []
+        for ln in body:
+            if " E" in ln:
+                head, v = ln.split(" E")
+                v, *rest = v.split(" ")
+                e += float(v)
+                ln = " ".join([f"{head} E{e:.5f}", *rest])
+            out.append(ln)
+        body = out + [f"G92 E{m.e:.5f}"]
+    return lines[:k] + ["; FEATURE: Support", *body] + lines[k:]
+
+
+def _support_beads(lines):
+    m = G.Machine(); feat = ""; out = []
+    for ln in lines:
+        if ln.startswith("; FEATURE:"):
+            feat = ln[10:].strip()
+        v = dict(G._ARG.findall(ln.split(";")[0])) if ln[:2] in ("G2", "G3") else None
+        seg = m.feed(ln)
+        if seg and feat == "Support":
+            P = G._arc(*seg[:4], v, ln[:2] == "G2") if v else np.array([seg[:2], seg[2:4]])
+            out.append((P, seg[4]))
+    return out, m
+
+
+@pytest.mark.parametrize("abs_e", [False, True])
+@pytest.mark.parametrize("body, whole", [
+    (["G1 X55 Y48 F30000", "G1 Z0.4", "G1 E0.8 F1800", "G1 F4800", "G1 X70 Y48 E0.5", "G1 X70 Y55 E0.23",
+      "G1 X50 Y55 E0.66", "G1 X50 Y65 E0.33", "G1 E-0.8 F1800"], 52.0),           # across, on, on to the next line
+    (["G1 X61.5 Y48 F30000", "G1 Z0.4", "G1 E0.8 F1800", "G1 F4800", "G1 X61.5 Y55 E0.231", "G1 X61.5 Y58 E0.099",
+      "G1 X75 Y58 E0.4455", "G1 X70 Y58 E-0.8"], 23.5),                               # ends on it, starts on it, wipe
+    (["G1 X66 Y55 F30000", "G1 Z0.4", "G1 E0.8 F1800", "G1 F4800", "G3 X57 Y55 I-4.5 J0 E0.4665",
+      "G1 E-0.8 F1800"], 14.14)])                                                      # an arc
+def test_supports_are_cut_around_the_anchor(abs_e, body, whole):
+    from shapely.geometry import LineString, box
+    lines = _with_support(abs_e, body)
+    was, m0 = _support_beads(lines)
+    new, st = G.anchor_gcode(lines, [_item(50, 50, index=0, name="Part")], log=lambda *_: None)
+    now, m1 = _support_beads(new)
+    anchor = box(60, 51, 63, 59)
+    assert now and all(LineString(P).distance(anchor) >= G.LW / 2 + 0.08 for P, _ in now)
+    ln = lambda b: sum(LineString(P).length for P, _ in b)
+    assert ln(was) == pytest.approx(whole, rel=0.02)
+    assert st["cut"] > 1 and ln(now) == pytest.approx(ln(was) - st["cut"], abs=0.05)
+    for P, e in now:                                                                    # the same flow as before
+        assert e / LineString(P).length == pytest.approx(0.033, rel=0.03)
+    assert (m1.x, m1.y, m1.z, m1.f) == (m0.x, m0.y, m0.z, m0.f) and m1.e == pytest.approx(m0.e, abs=1e-4)
+
+
+def test_supports_away_from_the_anchor_stay_as_they_are():
+    body = ["G1 X70 Y48 F30000", "G1 Z0.4", "G1 E0.8 F1800", "G1 X70 Y60 E0.4", "G1 E-0.8 F1800"]
+    lines = _with_support(False, body)
+    new, st = G.anchor_gcode(lines, [_item(50, 50, index=0, name="Part")], log=lambda *_: None)
+    assert st["cut"] == 0
+    s, e = zip(*_blocks(new))
+    drop = {i for a, b in zip(s, e) for i in range(a, b + 1)}
+    assert [ln for i, ln in enumerate(new) if i not in drop] == lines
+
+
+def test_support_layers_in_between_get_no_anchor():
+    """Independent support layer height: the layer 0.3 holds only a support of the same object."""
+    lines = make_gcode([(0, "Part", 0, 50, 50, 10)])
+    k = [i for i, ln in enumerate(lines) if ln == "; CHANGE_LAYER"][1]
+    extra = ["; CHANGE_LAYER", "; Z_HEIGHT: 0.3", "; LAYER_HEIGHT: 0.3", "G1 Z0.7 F3000", "; printing object Part id:0 copy 0",
+             "; start printing object, unique label id: 100", "M624 AQAAAAAAAAA=", "; FEATURE: Support",
+             "G1 X50 Y55 F30000", "G1 Z0.3", "G1 E0.8 F1800", "G1 X75 Y55 E0.8", "G1 E-0.8 F1800",
+             "; stop printing object, unique label id: 100", "M625"]
+    plain, a = G.anchor_gcode(lines, [_item(50, 50, index=0, name="Part")], log=lambda *_: None)
+    new, b = G.anchor_gcode(lines[:k] + extra + lines[k:], [_item(50, 50, index=0, name="Part")], log=lambda *_: None)
+    assert a["blocks"] == b["blocks"] and a["length"] == pytest.approx(b["length"])
+    assert b["cut"] == pytest.approx(3 + 2 * (G.LW / 2 + G.CUT_GAP), abs=0.02)      # its height reaches into two layers

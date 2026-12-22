@@ -92,6 +92,18 @@ The plugin runs in the OrcaSlicer window only; the command-line slicer does not 
 [Even Speed](https://github.com/akaspin/orca-even-speed): list Curl Anchors first, Even Speed
 second, so that the speed analysis sees the anchors.
 
+## Supports
+
+Anchors and supports work together. The plugin places the anchors first, then OrcaSlicer builds its
+supports, normal or tree, around them.
+
+If supports are switched on or changed after slicing, OrcaSlicer redoes only the supports, and they do
+not know about the anchors. The plugin then cuts them out around the anchors and says so in the
+notification. To have them built around the anchors, load the
+project again and slice.
+
+A raft does not work: anchors have to stand on the bed. The slice stops with an error.
+
 ## Tests
 
     python3 -m pytest tests

@@ -6,24 +6,28 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.0"
+# version = "0.2.2"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
 overhangs (seams on the edges, intermediate lines between them), and a drop-shaped tie (tip on
 the edge, bulb on the bed, brim around the bulb) is printed under each of them.
 
-Two steps of the slicing pipeline:
+Steps of the slicing pipeline:
   posSlice            per object: mesh -> overhangs layer by layer (OrcaSlicer's detect_overhangs)
                       -> seams and intermediate lines -> raw anchor shape, in the frame of the
                       object's slices (checked against the slices themselves). Seconds; cached
                       by geometry.
+  posIroning          with supports on: the anchors are shown to Orca's support step as part of the
+  posSupportMaterial  object, so the supports are built around them; then the outlines go back.
   psGCodePostProcess  the anchors are written into the G-code layer by layer, each instance's
                       block right after its start marker (its nozzle and filament; one loop or
                       one stroke per layer, the machine left as found, tagged `Anchor`; on the
                       first layer a brim, width and gap from the plugin's config). On Bambu
                       printers this runs right after slicing on the file the preview shows,
-                      on the others when the G-code is exported.
+                      on the others when the G-code is exported. What is left of the supports on
+                      an anchor is cut out of their lines: when only the supports were changed,
+                      Orca redoes them without posIroning, so they do not know the anchors.
 
 A panel under the 3D view shows the work and then the result, a notification repeats it after
 slicing.
@@ -38,6 +42,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -338,11 +343,61 @@ def _summary(st, anchors):
     return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g"
 
 
+def _has_supports(obj):
+    try:
+        v = obj.config_value("enable_support")
+    except Exception:
+        return True
+    return str(v).strip().lower() not in ("0", "false")
+
+
+def _reserve(it, obj, brim=0.0):
+    """lslices (what the support step reads) = the object + its anchors, on each layer also what an anchor
+    covers above it: no support grows under an anchor. On the first layer `brim` mm around the anchors stay
+    free for their brim. The region slices stay as they were. Returns the
+    number of layers changed."""
+    import numpy as np
+    import gcode_anchors as G
+    from anchor_trees import outline
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    k = orca.slicing.unscale(1000000) / 1e6
+    layers = list(obj.layers())
+    secs = G.sections(it["body"], [L.slice_z for L in layers])
+    seen = outline(it["part"])               # an anchor is printed only under the part
+    ring = lambda r: np.round(np.asarray(r.coords)[:-1, :2] / k).astype(np.int64)
+    above, n = None, 0
+    for L, s in zip(reversed(layers), reversed(secs)):
+        if s is not None:
+            s = s.intersection(seen)
+            above = s if above is None else unary_union([above, s])
+        if above is None or not L.regions():
+            continue
+        room = above
+        if brim and L is layers[0] and s is not None:
+            room = unary_union([above, s.buffer(brim, 8)])
+        own = [Polygon(np.array(e.contour.as_array(), float) * k,
+                       [np.array(h.as_array(), float) * k for h in e.holes]).buffer(0) for e in L.lslices()]
+        r0 = L.regions()[0]
+        keep = []
+        for q in r0.slices.surfaces:
+            c = orca.host.Surface(q.surface_type, q.expolygon)
+            c.thickness, c.bridge_angle, c.extra_perimeters = q.thickness, q.bridge_angle, q.extra_perimeters
+            keep.append(c)
+        r0.slices.set([orca.host.ExPolygon(ring(p.exterior), [ring(h) for h in p.interiors])
+                       for p in G.polys(unary_union(own + [room])) if p.area > .01], orca.host.SurfaceType.stInternal)
+        L.make_slices()
+        r0.slices.set(keep)
+        n += 1
+    return n
+
+
 class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
     def __init__(self):
         super().__init__()
         self._objects = {}       # PrintObject id -> dict(part, body, lines, ref, index, name, edges)
         self._last = None
+        self._held = set()       # PrintObject ids whose layer outlines hold the anchors right now
 
     def get_name(self):
         return "Curl Anchors"
@@ -359,11 +414,15 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
     def execute(self, ctx):
         try:
             cfg = _cfg(self)
+            if ctx.step == orca.slicing.Step.posSupportMaterial and ctx.object is not None:
+                return self._after_supports(ctx.object)
             if not cfg["enabled"]:
                 return orca.ExecutionResult.skipped("Curl Anchors: disabled")
             with _no_foreign_files():
                 if ctx.step == orca.slicing.Step.posSlice and ctx.object is not None:
                     return self._on_slice(ctx, cfg)
+                if ctx.step == orca.slicing.Step.posIroning and ctx.object is not None:
+                    return self._before_supports(ctx.object, cfg)
                 if ctx.step == orca.slicing.Step.psGCodePostProcess and ctx.gcode_path:
                     return self._on_gcode(ctx, cfg)
             return orca.ExecutionResult.success()
@@ -422,6 +481,27 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             f"lower than 1 mm {info.get('low', 0)}, with no way to the bed {info.get('closed', 0)}, "
             f"grid {info['grid']} mm, {time.time() - t:.1f} s")
 
+    def _before_supports(self, obj, cfg):
+        """Walls and infill are done, supports are next: show them the anchors as part of the object, so
+        that Orca builds the supports around the anchors."""
+        it = self._objects.get(obj.id())
+        if not it or it["body"] is None or not _has_supports(obj):
+            return orca.ExecutionResult.success()
+        self._held.add(obj.id())
+        n = _reserve(it, obj, cfg["brim_gap"] + cfg["brim_width"] if cfg["brim_width"] > 0 else 0.0)
+        return orca.ExecutionResult.success(f"Curl Anchors: supports keep clear of the anchors on {n} layers")
+
+    def _after_supports(self, obj):
+        """The outlines go back: brim and G-code read them too."""
+        held = obj.id() in self._held
+        if held:
+            for layer in obj.layers():
+                layer.make_slices()
+            self._held.discard(obj.id())
+        if obj.id() in self._objects:       # False: only the supports were redone, without posIroning
+            self._objects[obj.id()]["clear"] = held
+        return orca.ExecutionResult.success("Curl Anchors: layer outlines put back" if held else "")
+
     def _on_gcode(self, ctx, cfg):
         import gcode_anchors as G
         with open(ctx.gcode_path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
@@ -436,6 +516,10 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
                           "no edges to anchor")
             _PANEL.finish(self._last)
             return orca.ExecutionResult.success("Curl Anchors: nothing to anchor")
+        if _RAFT.search(text):               # the anchors stand on the bed, a raft is in their way
+            self._last = None
+            _PANEL.finish("stopped: the print has a raft")
+            return orca.ExecutionResult.failure(orca.PluginResult.FatalError, _RAFT_ERROR)
         cancelled = getattr(ctx, "cancelled", lambda: False)
 
         def note(p, text):
@@ -451,6 +535,8 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
                 f.write("\n".join(out) + "\n")
         self._last = _summary(st, anchors)
+        if st.get("cut") and any(o.get("clear") is False for o in items):
+            self._last += "; supports were changed on their own and are cut around the anchors"
         _PANEL.finish(self._last)
         return orca.ExecutionResult.success("Curl Anchors: " + "; ".join(msg))
 
@@ -470,6 +556,11 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
 
 class _Cancelled(Exception):
     pass
+
+
+_RAFT = re.compile(r"^; raft_layers = [1-9]", re.M)
+_RAFT_ERROR = ("Curl Anchors: this print has a raft, and anchors have to stand on the bed. "
+               "Turn the raft off, or remove Curl Anchors from the process.")
 
 
 @orca.plugin

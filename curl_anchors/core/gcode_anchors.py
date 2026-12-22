@@ -23,6 +23,7 @@ from shapely.geometry import Polygon, MultiPolygon, LineString, Point
 from shapely.ops import unary_union
 
 LW = 0.42; H = 0.2; WELD = 0.15; RETRACT = 0.4; HOP = 0.4
+CUT_GAP = 0.1       # mm between the anchor and a support line that was cut
 BLOCK_VOL = 1.0     # mm3 of an anchor inside another object that leaves the anchor out
 F_PRINT = 2400; F_FIRST = 1800; F_TRAVEL = 30000; F_Z = 3000; F_RETRACT = 1800
 
@@ -148,8 +149,10 @@ class Dialect:
                 break
         if self.bbl:
             self.layer, self.z, self.feat, self.width = "; CHANGE_LAYER", "; Z_HEIGHT:", "; FEATURE:", "; LINE_WIDTH:"
+            self.height = "; LAYER_HEIGHT:"
         else:
             self.layer, self.z, self.feat, self.width = ";LAYER_CHANGE", ";Z:", ";TYPE:", ";WIDTH:"
+            self.height = ";HEIGHT:"
 
     def zval(self, ln):
         return float(ln[len(self.z):].strip())
@@ -291,6 +294,7 @@ def brim_paths(F, busy, part, w, gap):
 
 _START = re.compile(r"^(; start printing object, unique label id:\s*(\S+)|EXCLUDE_OBJECT_START NAME=(\S+)|M486 S(\d+))")
 _STOP = re.compile(r"^(; stop printing object, unique label id:|EXCLUDE_OBJECT_END|M486 S-1)")
+_NOT_PART = ("Support", "Brim", "Skirt", "Prime tower", "Wipe tower", "Custom")
 _NAMED = re.compile(r"^; printing object (.*) id:(\d+) copy (\d+)\s*$")
 
 
@@ -302,9 +306,11 @@ def scan(lines, d):
       walls:  (label, z) -> bbox of the outer and overhang walls [x0, y0, x1, y1] (label None = whole layer)
       epm:    label -> [E/mm of outer walls on layer 1, on the rest]
       tools:  label -> {tool: outer wall length}
-      beads:  first-layer extrusions (Nx2 polylines)"""
+      beads:  first-layer extrusions (Nx2 polylines)
+      own:    label -> the layers the object itself is printed on (supports may have layers of their own)"""
     st = Machine()
     layers, occ, keys, walls, epm, tools, beads = [], [], {}, {}, {}, {}, []
+    own = collections.defaultdict(set)
     z = None; z1 = None; feat = ""; wipe = False; stage = 0; label = None; named = None
     for i, ln in enumerate(lines):
         if ln.startswith(d.feat):
@@ -344,6 +350,8 @@ def scan(lines, d):
         if seg is None or z is None:
             continue
         x0, y0, x1, y1, de = seg
+        if not feat.startswith(_NOT_PART):
+            own[label].add(z); own[None].add(z)
         if z <= z1 + 1e-6:
             if ln.startswith("G2") or ln.startswith("G3"):
                 beads.append(_arc(x0, y0, x1, y1, dict(_ARG.findall(ln.split(";")[0])), ln.startswith("G2")))
@@ -369,7 +377,7 @@ def scan(lines, d):
         t = tools.setdefault(label, {}); t[st.tool] = t.get(st.tool, 0.0) + L
     med = {k: (float(np.median(a or b)) if (a or b) else None, float(np.median(b or a)) if (a or b) else None)
            for k, (a, b) in epm.items()}
-    return layers, occ, keys, walls, med, tools, beads, z1
+    return layers, occ, keys, walls, med, tools, beads, z1, own
 
 
 def block(z, paths, epm, first, st, cfg, tags, back):
@@ -427,7 +435,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     from anchor_trees import outline
     from shapely.affinity import translate
     stats = dict(objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
-                 grams=0.0)
+                 grams=0.0, cut=0.0)
     if any(ln.startswith("; ANCHOR_START") for ln in lines):
         log("the G-code already holds anchors: left as it is")
         return lines, stats
@@ -436,7 +444,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
                and i and lines[i - 1].startswith(d.tag("Outer wall"))), None)
     if lw:
         LW = lw
-    layers, occ, keys, walls, epm, tools, beads, z1 = scan(lines, d)
+    layers, occ, keys, walls, epm, tools, beads, z1, printed = scan(lines, d)
     if not layers:
         log(f"no '{d.z}' layer marks: anchors not written")
         return lines, stats
@@ -545,6 +553,17 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     if blocked:
         log(f"{sum(map(len, blocked.values()))} anchor(s) left out: they would go through another object")
 
+    # an object prints on its own layers: supports (independent layer height) and other objects add
+    # layers in between, which are no layers of its anchors
+    def own_layers(lab):
+        zt = sorted(printed.get(lab) or printed.get(None) or ztops)
+        return zt, dict(zip(zt, np.diff([0.0] + zt)))
+
+    def own_mids(lab, top):
+        zt, h = own_layers(lab)
+        zt = [z for z in zt if z - h[z] < top]
+        return zt, [z - h[z] / 2 for z in zt], h
+
     # per object (and per instance with anchors left out): sections of the anchor shape and the
     # part on every layer, in its own frame
     geo = {}
@@ -561,21 +580,21 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
                 geo[key] = None
                 continue
             top = max(each[k].bounds[1][2] for k in keep)
-            zt, zm = mids(top)
+            zt, zm, h = own_mids(lab, top)
             per = [sections(each[k], zm) for k in keep]
             A = {z: unary_union([s for s in col if s is not None]) for z, col in zip(zt, zip(*per))}
             A = {z: (g if g is not None and not g.is_empty else None) for z, g in A.items()}
             lns = [it["lines"][k] for k in keep] if it.get("bodies") else it["lines"]
         else:
-            zt, zm = mids(it["body"].bounds[1][2])
+            zt, zm, h = own_mids(lab, it["body"].bounds[1][2])
             A = dict(zip(zt, sections(it["body"], zm)))
             lns = it["lines"]
         if (n, None) in geo and geo[(n, None)] is not None:
             P, out = geo[(n, None)]["P"], geo[(n, None)]["out"]
         else:
-            zp, zpm = mids(it["body"].bounds[1][2])
+            zp, zpm, _ = own_mids(lab, it["body"].bounds[1][2])
             P, out = dict(zip(zp, sections(it["part"], zpm))), outline(it["part"])
-        geo[key] = dict(A=A, P=P, out=out, lines=lns)
+        geo[key] = dict(A=A, P=P, out=out, lines=lns, h=h)
     inst = [(n, lab, sh) for n, lab, sh in inst if geo[(n, lab) if (n, lab) in blocked else (n, None)] is not None]
     stats["instances"] = len(inst)
     stats["anchors"] = sum(len(geo[(n, lab) if (n, lab) in blocked else (n, None)]["lines"]) for n, lab, _ in inst)
@@ -608,7 +627,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
                 if L is not None:
                     jobs.append((L[0], z, n, lab, sh, L[1]))
     jobs.sort(key=lambda j: (j[0], j[2]))
-    blocks = {}
+    blocks = {}; bands = []
     nz = len({j[1] for j in jobs}) or 1
     seen_z = set()
     for i, z, n, lab, sh, st in jobs:
@@ -630,7 +649,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         first = z <= z1 + 1e-6
         if ps is not None:
             sec = sec.difference(ps)
-        cp = contacts([q + sh for q in g["lines"]], z, hs[z])
+        cp = contacts([q + sh for q in g["lines"]], z, g["h"][z])
         if len(cp):                      # weld: disk on the line point, into the part at most WELD
             wd = unary_union([Point(*q).buffer(LW / 2 + WELD, 24) for q in cp])
             if ps is not None:
@@ -638,6 +657,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             sec = unary_union([sec, wd])
         sec = sec.intersection(out_)     # nothing past the part seen from above (user, 2026-12-06)
         paths = clip(paths_for(sec, first, out_in), out_in)
+        solid = unary_union([sec] + [LineString(P).buffer(LW / 2, 4) for P in paths])    # a thin sliver prints wider
         nb = 0.0
         if first and paths and bw:       # the slicer's brim knows nothing of the anchors
             bp = brim_paths(sec, busy, ps, bw, bgap)
@@ -653,20 +673,143 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         e = lm[0] if first else lm[1]
         tags = [d.tag("Anchor"), d.wtag(LW)]
         back = [t for t in (_tag_at(lines, i, d.feat), _tag_at(lines, i, d.width)) if t]
+        bands.append((z - g["h"][z], z, solid))
         blocks.setdefault(i, []).extend(block(z, paths, e, first, st, cfg, tags, back))
         L = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in paths)
         stats["blocks"] += 1; stats["length"] += L; stats["brim"] += nb; stats["filament"] += L * e
         r = _pick(diam, st["tool"], 1.75) / 2
         stats["grams"] += L * e * np.pi * r * r * _pick(dens, st["tool"], 1.24) / 1000
+    swap, stats["cut"] = cut_supports(lines, d, bands, cfg)
     out = []
     for i, ln in enumerate(lines):
         if i in blocks:
             out += blocks[i]
-        out.append(ln)
+        out += swap.get(i, (ln,))
     log(f"anchors: {stats['objects']} object(s), {stats['instances']} instance(s), {stats['blocks']} blocks, "
         f"{stats['length'] / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {stats['brim'] / 1000:.2f} m), "
-        f"{stats['grams']:.2f} g")
+        f"{stats['grams']:.2f} g" + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else ""))
     return out, stats
+
+
+def cut_supports(lines, d, bands, cfg):
+    """Take out of the support lines what lies on the anchors. bands: (bottom, top, section) of every anchor
+    layer. Returns ({line index: lines in its place}, mm taken out). Supports may have layers of their own,
+    so the heights are compared, not the layer numbers. The nozzle skips the hole; a hole over 2 mm with a
+    retraction and a hop."""
+    if not bands or not any(ln.startswith(d.feat + " Support") or ln.startswith(d.feat + "Support") for ln in lines):
+        return {}, 0.0
+    from shapely.prepared import prep
+    st = Machine(); feat = ""; z = None; h = H; areas = {}
+    swap = {}; gone = 0.0
+    at = None                 # where the nozzle really is while it is behind the slicer's idea of it
+    late_e = False            # absolute E: the E of the pieces left out has to be declared
+    grown = [(lo, hi, s.buffer(LW / 2 + CUT_GAP, 8)) for lo, hi, s in bands]
+    F = f"F{cfg['travel']:g}"
+
+    def area():
+        k = (z, h)
+        if k not in areas:
+            g = [s for lo, hi, s in grown if min(hi, z) - max(lo, z - h) > 0.01]
+            u = unary_union(g) if g else None
+            areas[k] = None if u is None else (u, prep(u))
+        return areas[k]
+
+    def go(x, y, now):
+        """From the real position to x, y without printing; now: the machine before this line."""
+        L = float(np.hypot(x - at[0], y - at[1])); g = []
+        R = cfg["retract"] if L > 2 and now["retr"] <= 1e-6 else 0.0
+        if now["abs_e"]:
+            g.append(f"G92 E{now['e']:.5f}")
+        if R:
+            g += [f"G1 E{now['e'] - R if now['abs_e'] else -R:.5f} F{F_RETRACT}", f"G1 Z{now['z'] + cfg['hop']:.3f} F{F_Z}"]
+        g.append(f"G1 X{x:.3f} Y{y:.3f} {F}")
+        if R:
+            g += [f"G1 Z{now['z']:.3f} F{F_Z}", f"G1 E{now['e'] if now['abs_e'] else R:.5f} F{F_RETRACT}"]
+        if now["f"]:
+            g.append(f"G1 F{now['f']:g}")
+        return g
+
+    for i, ln in enumerate(lines):
+        if ln.startswith(d.feat):
+            feat = ln[len(d.feat):].strip()
+        elif ln.startswith(d.z):
+            z = d.zval(ln)
+        elif ln.startswith(d.height):
+            h = float(ln[len(d.height):].strip())
+        if ln[:1] not in "GMT":
+            continue
+        now = st.snap()
+        seg = st.feed(ln)
+        a = area() if seg is not None and z is not None and feat.startswith("Support") else None
+        if a is not None:
+            x0, y0, x1, y1, de = seg
+            v = dict(_ARG.findall(ln.split(";")[0]))
+            P = _arc(x0, y0, x1, y1, v, ln.startswith("G2")) if ln[:2] in ("G2", "G3") else np.array([[x0, y0], [x1, y1]])
+            if a[1].intersects(LineString(P)):
+                now["f"] = st.f
+                s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+                keep = _outside(P, s, a[0])
+                left = sum(q - p for p, q in keep)
+                if left < s[-1] - 1e-6:
+                    gone += s[-1] - left
+                    out = []; here = at if at is not None else (x0, y0)
+                    for p, q in keep:
+                        b = _at(P, s, p)
+                        now2 = dict(now, e=now["e"] + de * p / s[-1])
+                        if np.hypot(b[0] - here[0], b[1] - here[1]) > 1e-3 or late_e:
+                            at = here
+                            out += go(b[0], b[1], now2); late_e = False
+                        elif not out and "F" in v:
+                            out.append(f"G1 F{st.f:g}")
+                        t0 = p
+                        for t in [t for t in s if p + 1e-6 < t < q - 1e-6] + [q]:
+                            c = _at(P, s, t)
+                            e = now["e"] + de * t / s[-1] if now["abs_e"] else de * (t - t0) / s[-1]
+                            out.append(f"G1 X{c[0]:.3f} Y{c[1]:.3f} E{e:.5f}"); t0 = t
+                        here = tuple(_at(P, s, q))
+                    if not keep and "F" in v:
+                        out.append(f"G1 F{st.f:g}")
+                    whole = bool(keep) and keep[-1][1] >= s[-1] - 1e-6
+                    at = None if whole else here
+                    late_e = now["abs_e"] and not whole
+                    swap[i] = out
+                    continue
+        if at is None and not late_e:
+            continue
+        c = ln.split(";")[0]; v = dict(_ARG.findall(c)) if ln[:3] in ("G0 ", "G1 ", "G2 ", "G3 ") else {}
+        if at is not None and (seg is not None or ("X" in v) != ("Y" in v)):
+            swap[i] = go(now["x"], now["y"], now) + [ln]; at = None; late_e = False
+        else:
+            if "E" in v and late_e:
+                swap[i] = [f"G92 E{now['e']:.5f}", ln]; late_e = False
+            if "X" in v:                    # a travel: the nozzle goes there from where it is
+                at = None
+    return swap, gone
+
+
+def _at(P, s, t):
+    return np.array([np.interp(t, s, P[:, 0]), np.interp(t, s, P[:, 1])])
+
+
+def _outside(P, s, area):
+    """Stretches (from, to) along the polyline P outside the area; scraps under 0.3 mm are dropped."""
+    cut = []
+    for a, b, s0, s1 in zip(P[:-1], P[1:], s[:-1], s[1:]):
+        if s1 - s0 < 1e-9:
+            continue
+        g = LineString([a, b]).intersection(area)
+        for q in getattr(g, "geoms", [g]):
+            if q.geom_type == "LineString" and not q.is_empty:
+                t = sorted(s0 + float(np.hypot(*(np.array(c) - a))) for c in (q.coords[0], q.coords[-1]))
+                cut.append(t)
+    out = []; t = 0.0
+    for lo, hi in sorted(cut):
+        if lo - t > 1e-6:
+            out.append((t, lo))
+        t = max(t, hi)
+    if s[-1] - t > 1e-6:
+        out.append((t, s[-1]))
+    return [(p, q) for p, q in out if q - p >= 0.3 or q - p >= s[-1] - 1e-6]
 
 
 def _tag_at(lines, i, prefix):
