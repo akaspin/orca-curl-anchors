@@ -6,12 +6,13 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.4"
+# version = "0.2.5"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
 overhangs (seams on the edges, intermediate lines between them), and a drop-shaped tie (tip on
-the edge, bulb on the bed, brim around the bulb) is printed under each of them.
+the edge, bulb on the bed, brim around the bulb) is printed under each of them. An edge with the part
+itself below gets one that stands on it (anchor_trees.stand).
 
 Steps of the slicing pipeline:
   posSlice            per object: mesh -> overhangs layer by layer (OrcaSlicer's detect_overhangs)
@@ -87,6 +88,7 @@ def _no_foreign_files():
         sys.path[:] = old_path
 
 _DEFAULTS = {"enabled": True,
+             "on_part": True,         # an edge with the part itself below gets an anchor from there
              "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
              "brim_gap": 0.1}         # mm between that brim and the anchor / the part
@@ -120,6 +122,9 @@ _CONFIG_UI = """
 <div class="row"><label for="spacing">Anchor spacing</label>
   <span><input type="number" id="spacing" min="0" max="200" step="1"><span class="unit">mm</span></span>
   <span class="hint">an anchor at least this often between the ends of an edge; 0 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
+<div class="row"><label for="on_part">Stand on the part</label>
+  <span><input type="checkbox" id="on_part"></span>
+  <span class="hint">an edge with the part itself below gets an anchor from there; it leaves a scar at both ends</span></div>
 <div class="row"><label for="brim_width">Anchor brim width</label>
   <span><input type="number" id="brim_width" min="0" max="30" step="0.5"><span class="unit">mm</span></span>
   <span class="hint">brim around each anchor base on the first layer; 0 = no brim</span></div>
@@ -135,7 +140,7 @@ _CONFIG_UI = """
   var $ = function (id) { return document.getElementById(id); };
   var saved = {};
   function read() {
-    var c = { enabled: $("enabled").checked };
+    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked };
     ["spacing", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
       c[k] = isFinite(v) && v >= 0 ? v : DEF[k];
@@ -146,7 +151,8 @@ _CONFIG_UI = """
   function refresh() {
     var ctx = window.orca.getContext() || {};
     var ro = ctx.readOnly === true;
-    ["enabled", "spacing", "brim_width", "brim_gap"].forEach(function (k) { $(k).disabled = ro; });
+    ["enabled", "on_part", "spacing", "brim_width", "brim_gap"].forEach(function (k) { $(k).disabled = ro; });
+    $("on_part").disabled = ro || !$("enabled").checked;
     $("spacing").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
     $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
@@ -156,13 +162,14 @@ _CONFIG_UI = """
   function show(cfg) {
     var c = Object.assign({}, DEF, cfg || {});
     $("enabled").checked = c.enabled !== false;
+    $("on_part").checked = c.on_part !== false;
     $("spacing").value = c.spacing;
     $("brim_width").value = c.brim_width;
     $("brim_gap").value = c.brim_gap;
     saved = read();
     refresh();
   }
-  ["enabled", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
+  ["enabled", "on_part", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
     $(k).addEventListener("input", refresh);
     $(k).addEventListener("change", refresh);
   });
@@ -378,6 +385,13 @@ def _summary(st, anchors):
     return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g"
 
 
+def _flag(obj, key):
+    try:
+        return str(obj.config_value(key)).strip().lower() in ("1", "true")
+    except Exception:
+        return False
+
+
 def _has_supports(obj):
     try:
         v = obj.config_value("enable_support")
@@ -410,6 +424,10 @@ def _reserve(it, obj):
             continue
         own = [Polygon(np.array(e.contour.as_array(), float) * k,
                        [np.array(h.as_array(), float) * k for h in e.holes]).buffer(0) for e in L.lslices()]
+        above = above.difference(unary_union(own))      # what stands on the part does not cover what is below it
+        if above.is_empty:
+            above = None
+            continue
         r0 = L.regions()[0]
         keep = []
         for q in r0.slices.surfaces:
@@ -494,11 +512,12 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         if ref is None:
             return orca.ExecutionResult.skipped("Curl Anchors: no slices to align to")
         gap, plastic = _spacing(ctx, obj, cfg)
-        key = f"{_geo_key(mesh)}-{gap:g}"
+        stand = bool(cfg["on_part"]) and not (_has_supports(obj) and _flag(obj, "support_on_build_plate_only"))
+        key = f"{_geo_key(mesh)}-{gap:g}-{stand:d}"
         t = time.time()
         if key not in _CACHE:
             with contextlib.redirect_stdout(io.StringIO()):             # the fit prints per point
-                body, lines, info = anchor_trees.build_object(mesh, {**anchor_trees.P, "spacing": gap}, log=lambda *_: None, progress=note)
+                body, lines, info = anchor_trees.build_object(mesh, {**anchor_trees.P, "spacing": gap, "on_part": stand}, log=lambda *_: None, progress=note)
             _CACHE[key] = (body, lines, info)
         body, lines, info = _CACHE[key]
         try:
@@ -511,7 +530,7 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         note(1.0, f"{len(lines)} anchors")
         return orca.ExecutionResult.success(
             f"Curl Anchors: object {obj.id()}: seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
-            f"lower than 1 mm {info.get('low', 0)}, with no way to the bed {info.get('closed', 0)}, "
+            f"lower than 1 mm {info.get('low', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
             f"spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm, {time.time() - t:.1f} s")
 
     def _before_supports(self, obj, cfg):

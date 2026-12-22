@@ -15,6 +15,7 @@ Layer 0 is the bed (the slicer treats all of it as contact), not an overhang her
 of the shrink model): a seam is where the slicer itself sees an overhang.
 """
 import numpy as np
+import shapely
 from shapely.geometry import Polygon, MultiPolygon, Point
 from shapely.ops import unary_union
 
@@ -29,6 +30,15 @@ def _polys(g):
     if isinstance(g, Polygon):
         return [] if g.is_empty else [g]
     return [p for q in getattr(g, "geoms", []) for p in _polys(q)]
+
+
+def _op(name, a, b):
+    """a.difference(b) and the like; GEOS gives up on some slices with nearly touching points: on a 0.1 um grid then."""
+    try:
+        return getattr(a, name)(b)
+    except shapely.errors.GEOSException:
+        a, b = (shapely.make_valid(shapely.set_precision(shapely.make_valid(g), 1e-4)) for g in (a, b))
+        return getattr(a, name)(b)
 
 
 def slices(mesh, h=0.2):
@@ -53,9 +63,9 @@ def overhangs(layers, threshold=30.0, fw=0.42):
         if L.is_empty:
             continue
         off = (lzt - lzb) / np.tan(rad)
-        d = L.difference(Lo.buffer(off, **SQUARE))
+        d = _op("difference", L, Lo.buffer(off, **SQUARE))
         if not d.is_empty:
-            d = d.buffer(off, **SQUARE).intersection(L).difference(Lo)
+            d = _op("difference", _op("intersection", d.buffer(off, **SQUARE), L), Lo)
         lower = unary_union([p for p in _polys(Lo) if not p.buffer(-fw / 2).is_empty])
         tails = []
         for p in _polys(L):
@@ -63,7 +73,7 @@ def overhangs(layers, threshold=30.0, fw=0.42):
                 continue
             if not p.buffer(0.5 * fw).intersects(lower):
                 if p.area < TAIL_AREA and not p.buffer(-0.1 * fw).is_empty:
-                    tails.append(p.difference(lower).buffer(0.05 * fw))
+                    tails.append(_op("difference", p, lower).buffer(0.05 * fw))
         if tails:
             d = unary_union([d] + tails)
         if d.is_empty or d.buffer(-0.1 * fw).is_empty:

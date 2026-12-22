@@ -165,6 +165,44 @@ def keels(mesh, lines=(), min_h=1.0, max_tilt=30.0, cell=0.4, near=2.5):
     return out
 
 
+def rims(mesh, lines=(), min_h=1.0, near=2.5, sharp=15.0, wide=2.5):
+    """Rims of flat undersides that hang in the air and round off upwards (a tray, a disc with a rounded edge):
+    too wide for a keel, and the rounding has no sharp edge to run a seam along. The line is the border of the
+    flat, the first thing printed in the air there. Same result and `lines` as keels()."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from seam_lines import _join
+    m = mesh.copy(); m.merge_vertices()
+    N = m.face_normals; T = m.triangles
+    flat = (N[:, 2] < -0.9995) & (T[:, :, 2].min(1) > min_h)
+    if not flat.any():
+        return []
+    A = m.face_adjacency; both = flat[A[:, 0]] & flat[A[:, 1]]; n = len(N)
+    lab = connected_components(coo_matrix((np.ones(both.sum()), A[both].T), shape=(n, n)), directed=False)[1]
+    one = flat[A[:, 0]] != flat[A[:, 1]]
+    ins = np.where(flat[A[one, 0]], A[one, 0], A[one, 1]); outs = np.where(flat[A[one, 0]], A[one, 1], A[one, 0])
+    E = m.face_adjacency_edges[one]
+    soft = (N[outs, 2] < -0.1) & (m.face_adjacency_angles[one] < np.radians(sharp)) & m.face_adjacency_convex[one]
+    dense = [_dense(np.asarray(q, float), 0.5) for q in lines if len(q) > 1]
+    old = cKDTree(np.vstack(dense)) if dense else None
+    out = []
+    for k in np.unique(lab[ins[soft]]):
+        face = unary_union([Polygon(t[:, :2]).buffer(1e-4) for t in T[lab == k]])
+        if face.buffer(-wide).is_empty:
+            continue
+        for q in _join([m.vertices[e] for e in E[soft & (lab[ins] == k)]]):
+            q = np.asarray(q, float)
+            if len(q) < 2 or np.linalg.norm(np.diff(q, axis=0), axis=1).sum() < 2.9:
+                continue
+            if old is not None and (old.query(_dense(q, 0.5))[0] < near).mean() > 0.6:
+                continue
+            out.append(dict(kind="rim", pts=np.round(q, 3).tolist()))
+    return out
+
+
 def _dense(q, step):
     L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
     t = np.linspace(0, L[-1], max(2, int(L[-1] / step) + 1))

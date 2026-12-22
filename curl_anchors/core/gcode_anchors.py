@@ -588,7 +588,9 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         else:
             zt, zm, h = own_mids(lab, it["body"].bounds[1][2])
             A = dict(zip(zt, sections(it["body"], zm)))
-            lns = it["lines"]
+            lns = it["lines"]                   # an edge no anchor fitted on gets no weld either
+            if it.get("bodies") and len(it["bodies"]) == len(lns):
+                lns = [q for q, b in zip(lns, it["bodies"]) if b is not None]
         if (n, None) in geo and geo[(n, None)] is not None:
             P, out = geo[(n, None)]["P"], geo[(n, None)]["out"]
         else:
@@ -629,7 +631,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     jobs.sort(key=lambda j: (j[0], j[2]))
     blocks = {}; bands = []
     nz = len({j[1] for j in jobs}) or 1
-    seen_z = set()
+    seen_z = set(); under = {}                  # per instance: its anchors on the layer below
     for i, z, n, lab, sh, st in jobs:
         if cancelled and cancelled():
             raise Cancelled()
@@ -657,7 +659,15 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             sec = unary_union([sec, wd])
         sec = sec.intersection(out_)     # nothing past the part seen from above (user, 2026-12-06)
         paths = clip(paths_for(sec, first, out_in), out_in)
-        solid = unary_union([sec] + [LineString(P).buffer(LW / 2, 4) for P in paths])    # a thin sliver prints wider
+        if not first:                    # what starts on nothing is not printed: a weld ahead of its anchor, a
+            zl = max((q for q in g["P"] if q < z - 1e-6), default=None)      # ring inside a hollow one
+            pl = g["P"].get(zl)
+            base = [q for q in (under.get((n, lab)), translate(pl, sh[0], sh[1]) if pl is not None else None) if q is not None]
+            base = unary_union(base).buffer(LW / 2) if base else Polygon()
+            paths = [P for P in paths if LineString(P).intersection(base).length >= 0.2 * LineString(P).length]
+        beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths]
+        under[(n, lab)] = unary_union(beads_) if beads_ else None
+        solid = unary_union([sec] + beads_)    # a thin sliver prints wider
         nb = 0.0
         if first and paths and bw:       # the slicer's brim knows nothing of the anchors
             bp = brim_paths(sec, busy, ps, bw, bgap)

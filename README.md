@@ -4,8 +4,9 @@ An OrcaSlicer plugin against corner and edge curl on materials that shrink (ABS,
 
 Shrinkage lifts the edges that hang over the bed. The plugin finds those edges where the slicer's
 own support detection sees overhangs; a smooth round underside, such as a lying cylinder, gets them
-along its lowest line. Under each one it prints a thin drop-shaped tie: the tip
-on the part's edge, the bulb on the bed, with a brim around the bulb. The ties go straight into
+along its lowest line, and a wide flat one with rounded rims, such as a tray on a stem, around the flat. Under each one it prints a thin drop-shaped tie: the tip
+on the part's edge, the bulb on the bed, with a brim around the bulb. An edge with the part itself below,
+such as a shelf over a shelf, gets a tie that stands on the part. The ties go straight into
 the G-code as their own line type, `Anchor`, so the model and the 3MF stay untouched.
 
 ![Anchors in the preview](docs/img/anchors-preview.png)
@@ -51,6 +52,7 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 |---|---|---|
 | Anchors | on | write the anchors |
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 10 mm for ABS, ASA, PETG and nylon, 8 for PC-ABS, 5 for PC, 20 for PLA, 100 for TPU |
+| Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part |
 
@@ -64,8 +66,7 @@ Two steps of the slicing pipeline:
 1. After slicing (`posSlice`), per object: the mesh goes through the slicer's overhang
    detection layer by layer, the curling edges are turned into seams with intermediate lines
    between them, and the anchor shape is built and checked against the object's slices. An edge
-   with the part under it (the ceiling of a hole, a ledge over a lower ledge) or 1 mm high or
-   lower gets no anchor; an object with over 1000 edges left is taken for a lattice or a texture
+   1 mm high or lower gets no anchor; an object with over 1000 edges left is taken for a lattice or a texture
    and gets none. This takes seconds to a few minutes per object and is cached by geometry.
 2. After the G-code is written (`psGCodePostProcess`), the anchors go in layer by layer: one
    loop or one stroke per layer, and the brim on the first layer. Each copy of each object gets
@@ -78,6 +79,12 @@ An anchor meets the edge with its tip only and does not reach past the part's ou
 above. A part that rests on or in another part is carried by it: parts of one object are
 checked together, and an anchor that would run into another object on the plate is left out.
 Where the tip is welded to the edge it leaves a small scar on the part.
+
+An anchor that stands on the part is thin at both ends and wider in the middle: it is stiff, and it breaks
+off at the ends. Its foot is two lines wide and needs a surface no steeper than 45 degrees, so it leaves
+a scar there too. There are none in holes, windows and slots, where two opposite walls are closer than
+40 mm: such a ceiling is carried at both ends, and nothing could be broken out of there. With supports on and
+OrcaSlicer's "On build plate only" ticked, the anchors stand on the bed only as well.
 
 On Bambu Lab printers OrcaSlicer runs the second step right after slicing on the file the preview
 shows, so the anchors are in the preview. On other printers OrcaSlicer runs it when the G-code is
@@ -101,6 +108,10 @@ Anchors and supports work together. The plugin places the anchors first, then Or
 supports around them, normal or tree, any style, with or without interface layers. On the first layer the
 supports stand on the bed and the anchors' brim fills what they leave free. The supports or their interface may be of
 another filament: the anchors keep the filament of the part's walls.
+
+An anchor has no interface layers and no gap, neither at the top nor at the bottom. A support carries from below and
+has to come off clean, so it may stand a little apart; an anchor pulls the edge down and holds only where it is
+fused to it, in the same plastic.
 
 If supports are switched on or changed after slicing, OrcaSlicer redoes only the supports, and they do
 not know about the anchors. The plugin then cuts them out around the anchors and says so in the
