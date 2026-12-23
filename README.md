@@ -63,14 +63,16 @@ layer; their retraction, z-hop, travel speed and accelerations come from the pri
 
 ## How it works
 
-Two steps of the slicing pipeline:
+Three steps of the slicing pipeline:
 
 1. After slicing (`posSlice`), per object: the mesh goes through the slicer's overhang
    detection layer by layer, the curling edges are turned into seams with intermediate lines
    between them, and the anchor shape is built and checked against the object's slices. An edge
    1 mm high or lower gets no anchor; an object with over 1000 edges left is taken for a lattice or a texture
    and gets none. This takes seconds to a few minutes per object and is cached by geometry.
-2. After the G-code is written (`psGCodePostProcess`), the anchors go in layer by layer: one
+2. With supports on, right before they are built (`posIroning`): the places of the anchors are added to
+   the layer outlines the supports are built from, and taken out again after them (`posSupportMaterial`).
+3. After the G-code is written (`psGCodePostProcess`), the anchors go in layer by layer: one
    loop or one stroke per layer, and the brim on the first layer. Each copy of each object gets
    its anchors right where the printer starts that object on the layer, so they print with the
    object's own nozzle and filament (an ABS part next to a TPU one gets ABS anchors), and
@@ -88,7 +90,7 @@ a scar there too. There are none in holes, windows and slots, where two opposite
 40 mm: such a ceiling is carried at both ends, and nothing could be broken out of there. With supports on and
 OrcaSlicer's "On build plate only" ticked, the anchors stand on the bed only as well.
 
-On Bambu Lab printers OrcaSlicer runs the second step right after slicing on the file the preview
+On Bambu Lab printers OrcaSlicer runs the last step right after slicing on the file the preview
 shows, so the anchors are in the preview. On other printers OrcaSlicer runs it when the G-code is
 exported: the file has the anchors, the preview does not show them. Both G-code dialects
 OrcaSlicer writes are supported.
@@ -106,19 +108,21 @@ second, so that the speed analysis sees the anchors.
 
 ## Supports
 
-Anchors and supports work together. The plugin places the anchors first, then OrcaSlicer builds its
-supports around them, normal or tree, any style, with or without interface layers. On the first layer the
-supports stand on the bed and the anchors' brim fills what they leave free. The supports or their interface may be of
+Anchors work together with supports, normal or tree, any style, with or without interface layers. Before
+OrcaSlicer builds the supports, the plugin shows it the places of the anchors as if they were part of the object, so
+the supports go around them. The anchors themselves are written into the finished G-code, after the supports, and a
+support line that still touches an anchor is cut there. On the first layer the supports stand on the bed and
+the anchors' brim fills what they leave free. The supports or their interface may be of
 another filament: the anchors keep the filament of the part's walls.
 
 An anchor has no interface layers and no gap, neither at the top nor at the bottom. A support carries from below and
 has to come off clean, so it may stand a little apart; an anchor pulls the edge down and holds only where it is
 fused to it, in the same plastic.
 
-If supports are switched on or changed after slicing, OrcaSlicer redoes only the supports, and they do
-not know about the anchors. The plugin then cuts them out around the anchors and says so in the
-notification. To have them built around the anchors, load the
-project again and slice.
+The supports go around the anchors only when the object is sliced from scratch. If supports are switched on, painted or changed after slicing,
+OrcaSlicer redoes only the supports and builds them straight through the anchors. The plugin then only cuts them out of
+the G-code around the anchors, so stubs of thin supports may be left, and says so in the notification. To avoid
+that, load the project again and slice.
 
 A raft does not work: anchors have to stand on the bed. The slice stops with an error.
 
