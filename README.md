@@ -53,13 +53,13 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Setting | Default | Meaning |
 |---|---|---|
 | Anchors | on | write the anchors |
-| Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 10 mm for ABS, ASA, PETG and nylon, 8 for PC-ABS, 5 for PC, 20 for PLA, 100 for TPU |
+| Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part |
 
-The part's own brim is OrcaSlicer's usual setting and works as before. Retraction, z-hop, travel
-speed and accelerations of the anchors come from the printer and process profiles.
+The part's own brim is OrcaSlicer's usual setting and works as before. The anchors print at 40 mm/s, 30 on the first
+layer; their retraction, z-hop, travel speed and accelerations come from the printer and process profiles.
 
 ## How it works
 
