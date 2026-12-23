@@ -24,6 +24,8 @@ packages (numpy, scipy, shapely, trimesh, networkx, manifold3d, rtree) itself wh
 plugin the first time; that needs the internet once and takes about half a minute, and a slice
 started before it is done goes without the anchors.
 
+Belt printers are not supported: slicing stops with a message.
+
 ## Install
 
 From Orca Cloud: subscribe to [Curl Anchors](https://cloud.orcaslicer.com/app/plugins/plugin-hub/3c436c9d-0af8-4eb7-a019-3a1c0c295f2b), sign in to OrcaSlicer with the

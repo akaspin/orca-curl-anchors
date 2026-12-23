@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.6"
+# version = "0.2.7"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -572,6 +572,10 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             self._last = None
             _PANEL.finish("stopped: the print has a raft")
             return orca.ExecutionResult.failure(orca.PluginResult.FatalError, _RAFT_ERROR)
+        if _BELT.search(text):               # its layers are tilted: nothing stands on the bed
+            self._last = None
+            _PANEL.finish("stopped: belt printers are not supported")
+            return orca.ExecutionResult.failure(orca.PluginResult.FatalError, "Curl Anchors: belt printers are not supported. Remove Curl Anchors from the process.")
         cancelled = getattr(ctx, "cancelled", lambda: False)
 
         def note(p, text):
@@ -610,6 +614,7 @@ class _Cancelled(Exception):
     pass
 
 
+_BELT = re.compile(r"^; belt_printer = 1", re.M)
 _RAFT = re.compile(r"^; raft_layers = [1-9]", re.M)
 _RAFT_ERROR = ("Curl Anchors: this print has a raft, and anchors have to stand on the bed. "
                "Turn the raft off, or remove Curl Anchors from the process.")

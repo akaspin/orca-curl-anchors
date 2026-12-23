@@ -300,3 +300,12 @@ def test_support_layers_in_between_get_no_anchor():
     new, b = G.anchor_gcode(lines[:k] + extra + lines[k:], [_item(50, 50, index=0, name="Part")], log=lambda *_: None)
     assert a["blocks"] == b["blocks"] and a["length"] == pytest.approx(b["length"])
     assert b["cut"] == pytest.approx(3 + 2 * (G.LW / 2 + G.CUT_GAP), abs=0.02)      # its height reaches into two layers
+
+
+def test_the_z_offset_moves_the_anchor_with_the_part():
+    """The layer marks do not count it: at z_offset 0.05 the anchors were pressed 0.05 mm into the layer below."""
+    lines = make_gcode([(0, "Part", 0, 50, 50, 10)])
+    z = lambda ls: sorted({float(ln.split("Z")[1].split()[0]) for s, e in _blocks(ls) for ln in ls[s:e] if ln.startswith("G1 Z")})
+    a, _ = G.anchor_gcode(lines, [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(0, 0))
+    b, _ = G.anchor_gcode(lines + ["; z_offset = 0.05"], [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(0, 0))
+    assert z(b)[0] == pytest.approx(z(a)[0] + .05)

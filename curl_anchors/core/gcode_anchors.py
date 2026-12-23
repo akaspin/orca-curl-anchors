@@ -383,6 +383,7 @@ def scan(lines, d):
 def block(z, paths, epm, first, st, cfg, tags, back):
     """G-code for one anchor block: from the machine state st back to the same state."""
     R = max(cfg["retract"], st["retr"])
+    z += cfg.get("z_offset", 0.0)                 # the layer marks do not count it, the moves do
     zt = max(st["z"], z + cfg["hop"])
     g = ["; ANCHOR_START"]
     if st["abs_e"]:
@@ -453,7 +454,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     bw, bgap = brim_setting(lines) if brim is None else (max(0.0, float(brim[0])), max(0.0, float(brim[1])))
     dens = _cfg_list(lines, "filament_density"); diam = _cfg_list(lines, "filament_diameter")
     cfg = dict(retract=_pick(_cfg_list(lines, "retraction_length"), 0, RETRACT),
-               hop=max(_pick(_cfg_list(lines, "z_hop"), 0, HOP), 0.2),
+               hop=max(_pick(_cfg_list(lines, "z_hop"), 0, HOP), 0.2), z_offset=_pick(_cfg_list(lines, "z_offset"), 0, 0.0),
                travel=min(_pick(_cfg_list(lines, "travel_speed"), 0, F_TRAVEL / 60) * 60, F_TRAVEL))
     acc = (_pick(_cfg_list(lines, "outer_wall_acceleration"), 0, None),
            _pick(_cfg_list(lines, "initial_layer_acceleration"), 0, None))
