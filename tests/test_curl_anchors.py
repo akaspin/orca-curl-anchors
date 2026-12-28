@@ -288,6 +288,70 @@ def test_supports_away_from_the_anchor_stay_as_they_are():
     assert [ln for i, ln in enumerate(new) if i not in drop] == lines
 
 
+def _beads(lines, d, feat):
+    """First-layer beads of one line type: [(polyline, E)] and the machine at the end."""
+    m = G.Machine(); now = ""; z = None; out = []
+    for ln in lines:
+        if ln.startswith(d.feat):
+            now = ln[len(d.feat):].strip()
+        elif ln.startswith(d.z):
+            z = d.zval(ln)
+        seg = m.feed(ln)
+        if seg and now == feat and z == H:
+            out.append((np.array([seg[:2], seg[2:4]]), seg[4]))
+    return out, m
+
+
+@pytest.mark.parametrize("feat", ["Brim", "Skirt"])
+@pytest.mark.parametrize("bbl, abs_e", [(True, False), (True, True), (False, False)])
+def test_the_parts_brim_leaves_room_for_the_anchor(bbl, abs_e, feat):
+    """The slicer lays the part's brim where the anchor stands: the anchor was printed on top of it, twice the plastic."""
+    from shapely.geometry import LineString, box
+    lines = make_gcode([(0, "Part", 0, 50, 50, 10)], bbl=bbl, abs_e=abs_e)
+    d = G.Dialect(lines)
+    k = next(i for i, ln in enumerate(lines) if ln.startswith("; printing object"))
+    e, body = 0.0, [d.tag(feat), d.wtag(0.42)]
+    for r in range(8):                                      # rings around the part, across the anchor at x 60..63
+        o = 0.31 + 0.42 * r; q = [(50 - o, 50 - o), (60 + o, 50 - o), (60 + o, 60 + o), (50 - o, 60 + o), (50 - o, 50 - o)]
+        body += [f"G1 X{q[0][0]:.3f} Y{q[0][1]:.3f} F30000", "G1 Z0.2", "G1 F3000"]
+        for a, b in zip(q, q[1:]):
+            de = 0.033 * float(np.hypot(b[0] - a[0], b[1] - a[1])); e += de
+            body.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{e if abs_e else de:.5f}")
+    lines = lines[:k] + body + (["G92 E0"] if abs_e else []) + lines[k:]
+    was, m0 = _beads(lines, d, feat)
+    new, st = G.anchor_gcode(lines, [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(5, 0.1))
+    now, m1 = _beads(new, d, feat)
+    foot = box(60.31, 51, 63, 59)
+    assert min(LineString(P).distance(foot) for P, _ in was) == 0
+    assert min(LineString(P).distance(foot) for P, _ in now) >= G.LW / 2 + 0.08
+    L = lambda b: sum(LineString(P).length for P, _ in b)
+    assert st["cut_brim"] > 20 and st["cut"] == 0            # no word about supports: there are none
+    assert L(now) == pytest.approx(L(was) - st["cut_brim"], abs=0.05)
+    for P, de in now:
+        assert de / LineString(P).length == pytest.approx(0.033, rel=0.03)
+    assert (m1.x, m1.y, m1.z, m1.f) == (m0.x, m0.y, m0.z, m0.f) and m1.e == pytest.approx(m0.e, abs=1e-4)
+
+
+def test_an_anchors_brim_leaves_room_for_the_next_object():
+    """Its anchor is printed later: the brim of the first one used to lie under it."""
+    from shapely.geometry import LineString, box
+    lines = make_gcode([(0, "A", 0, 50, 50, 10), (1, "B", 0, 50, 61, 10)])
+    new, _ = G.anchor_gcode(lines, [_item(50, 50, 0, "A"), _item(50, 61, 1, "B")], log=lambda *_: None, brim=(5, 0.1))
+    own, foot = box(60, 51, 63, 59), box(60.3, 62, 63, 70)
+    beads, _ = _beads(new, G.Dialect(new), "Anchor")
+    first = [P for P, _ in beads if LineString(P).distance(own) > 0 and P[:, 1].max() < 62]
+    assert first and min(LineString(P).distance(foot) for P in first) >= G.LW / 2 - 0.06      # touches at most
+
+
+def test_a_fuzzy_skin_does_not_hide_the_part():
+    """It moves the walls at random by its thickness on every side: over 0.3 mm in all, and no anchor was written."""
+    lines = make_gcode([(0, "Part", 0, 49.8, 49.8, 10.4)])
+    item = dict(_item(50, 50, 0, "Part"), ref=dict(z=0.4, center=(55.0, 55.0), size=(10.0, 10.0)))
+    run = lambda ls: G.anchor_gcode(ls, [item], log=lambda *_: None, brim=(0, 0))[1]["blocks"]
+    assert run(lines) == 0 and run(lines + ["; fuzzy_skin = none", "; fuzzy_skin_thickness = 0.2"]) == 0
+    assert run(lines + ["; fuzzy_skin = all", "; fuzzy_skin_thickness = 0.2"]) > 0
+
+
 def test_support_layers_in_between_get_no_anchor():
     """Independent support layer height: the layer 0.3 holds only a support of the same object."""
     lines = make_gcode([(0, "Part", 0, 50, 50, 10)])

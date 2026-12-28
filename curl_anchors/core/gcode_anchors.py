@@ -240,6 +240,12 @@ def _cfg_list(lines, key):
     return []
 
 
+def fuzz(lines):
+    """mm a fuzzy skin may move a wall out or in: fuzzy_skin_thickness, 0 when it is off."""
+    on = next((ln.split("=", 1)[1].strip() for ln in reversed(lines) if ln.startswith("; fuzzy_skin = ")), "none")
+    return 0.0 if on in ("none", "disabled_fuzzy") else _pick(_cfg_list(lines, "fuzzy_skin_thickness"), 0, 0.0)
+
+
 def _pick(vals, i, default):
     v = vals[i] if 0 <= i < len(vals) else (vals[0] if vals else None)
     return default if v is None else v
@@ -436,7 +442,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     from anchor_trees import outline
     from shapely.affinity import translate
     stats = dict(objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
-                 grams=0.0, cut=0.0)
+                 grams=0.0, cut=0.0, cut_brim=0.0)
     if any(ln.startswith("; ANCHOR_START") for ln in lines):
         log("the G-code already holds anchors: left as it is")
         return lines, stats
@@ -483,6 +489,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     # where each object prints: (label, shift) per instance. The object's index and name (the
     # `; printing object` comments) pick its instances, its size checks them: an index from a
     # slice before an object was deleted points at another object
+    loose = 2 * fuzz(lines)                  # both sides of the outline wander
     inst, room = [], []                      # room: every instance with its part, anchored or not
     for n, it in enumerate(items):
         if it.get("part") is None:
@@ -495,7 +502,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
 
         def fits(lab):
             bb = bbox(lab, ref["z"])
-            return bb is not None and np.all(np.abs(bb[1] - want) < max(0.3, 0.02 * want.max()))
+            return bb is not None and np.all(np.abs(bb[1] - want) < max(0.3, 0.02 * want.max()) + loose)
         pool = labels if marked else [None]
         if keys and it.get("name") is not None:
             pool = [lab for lab in pool if keys.get(lab, (None, None, None))[2] == it["name"]]
@@ -633,6 +640,23 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     blocks = {}; bands = []
     nz = len({j[1] for j in jobs}) or 1
     seen_z = set(); under = {}                  # per instance: its anchors on the layer below
+    feet = []                                   # first layer: every anchor stands before any brim is laid
+
+    def write(i, z, n, lab, st, paths, nb):
+        lm = epm.get(lab) or epm.get(None) or next(iter(epm.values()), None)
+        if lm is None or lm[0] is None:
+            return False
+        first = z <= z1 + 1e-6
+        e = lm[0] if first else lm[1]
+        tags = [d.tag("Anchor"), d.wtag(LW)]
+        back = [t for t in (_tag_at(lines, i, d.feat), _tag_at(lines, i, d.width)) if t]
+        blocks.setdefault(i, []).extend(block(z, paths, e, first, st, cfg, tags, back))
+        L = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in paths)
+        stats["blocks"] += 1; stats["length"] += L; stats["brim"] += nb; stats["filament"] += L * e
+        r = _pick(diam, st["tool"], 1.75) / 2
+        stats["grams"] += L * e * np.pi * r * r * _pick(dens, st["tool"], 1.24) / 1000
+        return True
+
     for i, z, n, lab, sh, st in jobs:
         if cancelled and cancelled():
             raise Cancelled()
@@ -669,28 +693,26 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths]
         under[(n, lab)] = unary_union(beads_) if beads_ else None
         solid = unary_union([sec] + beads_)    # a thin sliver prints wider
-        nb = 0.0
-        if first and paths and bw:       # the slicer's brim knows nothing of the anchors
-            bp = brim_paths(sec, busy, ps, bw, bgap)
-            nb = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in bp)
-            paths += bp
-            busy = unary_union([busy] + [LineString(P).buffer(LW / 2, 4) for P in paths])
         if not paths:
             continue
-        lm = epm.get(lab) or epm.get(None) or next(iter(epm.values()), None)
-        if lm is None or lm[0] is None:
+        bands.append((z - g["h"][z], z, solid))
+        if first:
+            feet.append((i, z, n, lab, st, paths, sec, ps, solid))
+        elif not write(i, z, n, lab, st, paths, 0.0):
             log("no outer wall to take the flow from: anchors not written")
             return lines, dict(stats, objects=0, instances=0)
-        e = lm[0] if first else lm[1]
-        tags = [d.tag("Anchor"), d.wtag(LW)]
-        back = [t for t in (_tag_at(lines, i, d.feat), _tag_at(lines, i, d.width)) if t]
-        bands.append((z - g["h"][z], z, solid))
-        blocks.setdefault(i, []).extend(block(z, paths, e, first, st, cfg, tags, back))
-        L = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in paths)
-        stats["blocks"] += 1; stats["length"] += L; stats["brim"] += nb; stats["filament"] += L * e
-        r = _pick(diam, st["tool"], 1.75) / 2
-        stats["grams"] += L * e * np.pi * r * r * _pick(dens, st["tool"], 1.24) / 1000
-    swap, stats["cut"] = cut_supports(lines, d, bands, cfg)
+    if bw and feet:                      # the slicer's brim knows nothing of the anchors
+        busy = unary_union([busy] + [f[-1] for f in feet])
+    for i, z, n, lab, st, paths, sec, ps, _ in feet:
+        bp = brim_paths(sec, busy, ps, bw, bgap) if bw else []
+        if bp:
+            busy = unary_union([busy] + [LineString(P).buffer(LW / 2, 4) for P in bp])
+        nb = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in bp)
+        if not write(i, z, n, lab, st, paths + bp, nb):
+            log("no outer wall to take the flow from: anchors not written")
+            return lines, dict(stats, objects=0, instances=0)
+    swap, gone = cut_lines(lines, d, bands, cfg, bgap)
+    stats["cut"], stats["cut_brim"] = gone["Support"], gone["Brim"] + gone["Skirt"]
     out = []
     for i, ln in enumerate(lines):
         if i in blocks:
@@ -698,29 +720,39 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         out += swap.get(i, (ln,))
     log(f"anchors: {stats['objects']} object(s), {stats['instances']} instance(s), {stats['blocks']} blocks, "
         f"{stats['length'] / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {stats['brim'] / 1000:.2f} m), "
-        f"{stats['grams']:.2f} g" + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else ""))
+        f"{stats['grams']:.2f} g" + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else "")
+        + (f", the part's brim cut by {stats['cut_brim'] / 1000:.2f} m" if stats["cut_brim"] else ""))
     return out, stats
 
 
-def cut_supports(lines, d, bands, cfg):
-    """Take out of the support lines what lies on the anchors. bands: (bottom, top, section) of every anchor
-    layer. Returns ({line index: lines in its place}, mm taken out). Supports may have layers of their own,
+_CUT = ("Support", "Brim", "Skirt")
+
+
+def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP):
+    """Take out of the slicer's support, brim and skirt lines what lies on the anchors: it knows nothing of them.
+    bands: (bottom, top, section) of every anchor layer; brim_gap: mm between an anchor and the part's brim.
+    Returns ({line index: lines in its place}, mm taken out per kind). Supports may have layers of their own,
     so the heights are compared, not the layer numbers. The nozzle skips the hole; a hole over 2 mm with a
     retraction and a hop."""
-    if not bands or not any(ln.startswith(d.feat + " Support") or ln.startswith(d.feat + "Support") for ln in lines):
-        return {}, 0.0
+    gone = dict.fromkeys(_CUT, 0.0)
+
+    def kind_of(feat):
+        return next((k for k in _CUT if feat.startswith(k)), None)
+    last = max((i for i, ln in enumerate(lines) if ln.startswith(d.feat) and kind_of(ln[len(d.feat):].strip())), default=None)
+    if not bands or last is None:
+        return {}, gone
     from shapely.prepared import prep
-    st = Machine(); feat = ""; z = None; h = H; areas = {}
-    swap = {}; gone = 0.0
+    st = Machine(); feat = None; z = None; h = H; areas = {}
+    swap = {}
     at = None                 # where the nozzle really is while it is behind the slicer's idea of it
     late_e = False            # absolute E: the E of the pieces left out has to be declared
-    grown = [(lo, hi, s.buffer(LW / 2 + CUT_GAP, 8)) for lo, hi, s in bands]
+    grown = {gap: [(lo, hi, s.buffer(LW / 2 + gap, 8)) for lo, hi, s in bands] for gap in {CUT_GAP, brim_gap}}
     F = f"F{cfg['travel']:g}"
 
-    def area():
-        k = (z, h)
+    def area(gap):
+        k = (z, h, gap)
         if k not in areas:
-            g = [s for lo, hi, s in grown if min(hi, z) - max(lo, z - h) > 0.01]
+            g = [s for lo, hi, s in grown[gap] if min(hi, z) - max(lo, z - h) > 0.01]
             u = unary_union(g) if g else None
             areas[k] = None if u is None else (u, prep(u))
         return areas[k]
@@ -742,7 +774,9 @@ def cut_supports(lines, d, bands, cfg):
 
     for i, ln in enumerate(lines):
         if ln.startswith(d.feat):
-            feat = ln[len(d.feat):].strip()
+            feat = kind_of(ln[len(d.feat):].strip())
+            if i > last and at is None and not late_e:
+                break                       # nothing to cut from here on
         elif ln.startswith(d.z):
             z = d.zval(ln)
         elif ln.startswith(d.height):
@@ -751,7 +785,7 @@ def cut_supports(lines, d, bands, cfg):
             continue
         now = st.snap()
         seg = st.feed(ln)
-        a = area() if seg is not None and z is not None and feat.startswith("Support") else None
+        a = area(brim_gap if feat == "Brim" else CUT_GAP) if seg is not None and z is not None and feat else None
         if a is not None:
             x0, y0, x1, y1, de = seg
             v = dict(_ARG.findall(ln.split(";")[0]))
@@ -762,7 +796,7 @@ def cut_supports(lines, d, bands, cfg):
                 keep = _outside(P, s, a[0])
                 left = sum(q - p for p, q in keep)
                 if left < s[-1] - 1e-6:
-                    gone += s[-1] - left
+                    gone[feat] += s[-1] - left
                     out = []; here = at if at is not None else (x0, y0)
                     for p, q in keep:
                         b = _at(P, s, p)

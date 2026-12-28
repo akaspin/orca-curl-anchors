@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.7"
+# version = "0.2.8"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -24,7 +24,7 @@ Steps of the slicing pipeline:
   psGCodePostProcess  the anchors are written into the G-code layer by layer, each instance's
                       block right after its start marker (its nozzle and filament; one loop or
                       one stroke per layer, the machine left as found, tagged `Anchor`; on the
-                      first layer a brim, width and gap from the plugin's config). On Bambu
+                      first layer a brim, width and gap from the plugin's config; the part's own brim is cut out around them). On Bambu
                       printers this runs right after slicing on the file the preview shows,
                       on the others when the G-code is exported. What is left of the supports on
                       an anchor is cut out of their lines: when only the supports were changed,

@@ -19,7 +19,7 @@ notification repeats it.
 
 ## Requirements
 
-OrcaSlicer 2.5 or newer (tested on 2.5.3 and 2.5.4). OrcaSlicer installs the plugin's Python
+OrcaSlicer 2.5 or newer (tested on 2.5.3, 2.5.4 and 2.5.5). OrcaSlicer installs the plugin's Python
 packages (numpy, scipy, shapely, trimesh, networkx, manifold3d, rtree) itself when it loads the
 plugin the first time; that needs the internet once and takes about half a minute, and a slice
 started before it is done goes without the anchors.
@@ -56,9 +56,9 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
-| Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part |
+| Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part, and between an anchor and the part's own brim |
 
-The part's own brim is OrcaSlicer's usual setting and works as before. The anchors print at 40 mm/s, 30 on the first
+The part's own brim is OrcaSlicer's usual setting; where an anchor stands in it (or in a skirt), the brim is cut out around the anchor. The anchors print at 40 mm/s, 30 on the first
 layer; their retraction, z-hop, travel speed and accelerations come from the printer and process profiles.
 
 ## How it works
