@@ -176,7 +176,7 @@ def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
     c, d, t = pq.on_surface(Q[None]); p = c[0]; path = [p]; prev = hd / np.linalg.norm(hd)
     cz = np.cos(np.radians(flat_deg))
     for _ in range(nmax):
-        n = sub.face_normals[t[0]]
+        n = pq.nrm[t[0]]
         g = np.array([0.0, 0.0, 1.0]) - n[2] * n
         if abs(n[2]) > cz or np.linalg.norm(g) < 1e-6:
             g = prev - (prev @ n) * n
@@ -258,12 +258,14 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         near = tree.query_ball_point(m.triangles_center[fsel], 1.2 * a)
         flift = np.zeros(len(m.faces)); flift[fsel] = [lift[q].max() if q else 0.0 for q in near]
     out = []; metas = []
-    V = o.vertices
+    # plain arrays: trimesh hashes the whole mesh each time one of these is asked for
+    V, MN, FE, OC = (np.asarray(q) for q in (o.vertices, m.face_normals, o.face_adjacency_edges, o.triangles_center))
+    by = np.argsort(flab, kind="stable"); ends = np.searchsorted(flab[by], np.arange(nc + 1))
     for k in range(nc):
-        fk = np.nonzero(flab == k)[0]
+        fk = by[ends[k]:ends[k + 1]]
         if not geo_only and (flift[fk] >= T).sum() < 3:
             continue
-        nzm = np.median(m.face_normals[fk][:, 2])
+        nzm = np.median(MN[fk][:, 2])
         if nzm <= steep_nz:  # near-horizontal overhang: held by its flat edge seams, no cross lines
             continue
         sub = m.submesh([fk], append=True)
@@ -272,9 +274,9 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         # from the edge (wall over a cove, the rounding going on up). Lower boundary = base: the
         # neighbour does not rise (bed, step, the surface going on down to material).
         inc = lab == k; one = inc[adj[:, 0]] ^ inc[adj[:, 1]]
-        out_f = np.where(inc[adj[one, 0]], adj[one, 1], adj[one, 0]); bnd_all = o.face_adjacency_edges[one]
+        out_f = np.where(inc[adj[one, 0]], adj[one, 1], adj[one, 0]); bnd_all = FE[one]
         e0, e1 = V[bnd_all[:, 0]], V[bnd_all[:, 1]]; ev = e1 - e0
-        cw = o.triangles_center[out_f] - e0
+        cw = OC[out_f] - e0
         w = cw - ev * ((cw * ev).sum(1) / np.maximum((ev * ev).sum(1), 1e-12))[:, None]
         up = w[:, 2] > 0.1 * np.linalg.norm(w, axis=1)
         bnd = bnd_all[up & (np.maximum(e0[:, 2], e1[:, 2]) >= zbed)]
@@ -314,7 +316,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         bb = bb[np.degrees(np.arctan2(np.abs(dvb[:, 2]), np.linalg.norm(dvb[:, :2], axis=1))) < flat_deg]
         bases = [q for q in _join([V[b] for b in bb]) if len(q) > 1]
         feet = np.array([min(s["pts"], key=lambda p: p[2]) for s in (seam_list or [])]).reshape(-1, 3)
-        pq = _Surface(sub); cuts = []; tags = []
+        pq = _Surface(sub); cuts = []; tags = []; SC = np.asarray(sub.triangles_center)
         for bi, q in enumerate(bases):
             Lq = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
             if Lq[-1] < a:
@@ -340,7 +342,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                     return q[ii] + (tt - Lq[ii]) / max(Lq[ii + 1] - Lq[ii], 1e-9) * (q[ii + 1] - q[ii])
                 tb = _at(t + 1.0) - _at(t - 1.0)  # base direction over +-1 mm, not one short segment
                 hd = np.array([-tb[1], tb[0], 0.0])
-                cen = sub.triangles_center[np.linalg.norm(sub.triangles_center - Q, axis=1) < 1.5]
+                cen = SC[np.linalg.norm(SC - Q, axis=1) < 1.5]
                 if np.linalg.norm(hd) < 1e-9 or not len(cen):
                     continue
                 if ((cen - Q) @ hd).mean() < 0:

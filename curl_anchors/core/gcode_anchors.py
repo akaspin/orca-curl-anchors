@@ -435,14 +435,15 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     G-code (start marker of the exclude-object labels) gets its anchors right after its start
     marker on every layer, so they print with its nozzle and filament; without markers the anchors
     of all objects go at the start of the layer. brim: (width, gap) of the anchor brim, width 0 =
-    none; None = the slicer's brim_width / brim_object_gap.
+    none; None = the slicer's brim_width / brim_object_gap. item["instead"] = dict(lines, zone, reach): anchor lines that
+    stand in for the slicer's supports there (support_swap.py).
 
     Returns (new lines, stats dict)."""
     global LW
     from anchor_trees import outline
     from shapely.affinity import translate
     stats = dict(objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
-                 grams=0.0, cut=0.0, cut_brim=0.0)
+                 grams=0.0, cut=0.0, cut_brim=0.0, instead=0.0)
     if any(ln.startswith("; ANCHOR_START") for ln in lines):
         log("the G-code already holds anchors: left as it is")
         return lines, stats
@@ -711,8 +712,24 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         if not write(i, z, n, lab, st, paths + bp, nb):
             log("no outer wall to take the flow from: anchors not written")
             return lines, dict(stats, objects=0, instances=0)
-    swap, gone = cut_lines(lines, d, bands, cfg, bgap)
-    stats["cut"], stats["cut_brim"] = gone["Support"], gone["Brim"] + gone["Skirt"]
+    needless = []
+    if any(items[n].get("instead") for n, _, _ in inst) and any(ln.startswith(d.feat) and "Support" in ln for ln in lines):
+        import support_swap
+        if progress:
+            progress(1.0, "taking out the supports the anchors replace")
+        hangs, laid = [], {}
+        for n, lab, sh in room:
+            mark = items[n].get("instead") if (n, lab) in gkey else None
+            drawn = {id(q) for q in geo[gkey[(n, lab)]]["lines"]} if mark else ()
+            zt, zm, h = own_mids(lab, items[n]["part"].bounds[1][2])
+            key = (gkey.get((n, lab), n), bool(mark), tuple(zt))
+            if key not in laid:
+                laid[key] = support_swap.overhangs(items[n]["part"], [(z - h[z], z) for z in zt], **(
+                    dict(mark, lines=[q for q in mark["lines"] if id(q) in drawn]) if mark else {}))
+            hangs.append({k: tuple(translate(g, sh[0], sh[1]) for g in v) for k, v in laid[key].items()})
+        needless = support_swap.needless(lines, d, hangs)
+    swap, gone = cut_lines(lines, d, bands, cfg, bgap, needless)
+    stats["cut"], stats["instead"], stats["cut_brim"] = gone["Support"] - gone["instead"], gone["instead"], gone["Brim"] + gone["Skirt"]
     out = []
     for i, ln in enumerate(lines):
         if i in blocks:
@@ -721,6 +738,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     log(f"anchors: {stats['objects']} object(s), {stats['instances']} instance(s), {stats['blocks']} blocks, "
         f"{stats['length'] / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {stats['brim'] / 1000:.2f} m), "
         f"{stats['grams']:.2f} g" + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else "")
+        + (f", supports replaced {stats['instead'] / 1000:.2f} m" if stats["instead"] else "")
         + (f", the part's brim cut by {stats['cut_brim'] / 1000:.2f} m" if stats["cut_brim"] else ""))
     return out, stats
 
@@ -728,13 +746,14 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
 _CUT = ("Support", "Brim", "Skirt")
 
 
-def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP):
+def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP, needless=()):
     """Take out of the slicer's support, brim and skirt lines what lies on the anchors: it knows nothing of them.
-    bands: (bottom, top, section) of every anchor layer; brim_gap: mm between an anchor and the part's brim.
+    bands: (bottom, top, section) of every anchor layer; brim_gap: mm between an anchor and the part's brim;
+    needless: (bottom, top, region) of the support layers, what the anchors replace there.
     Returns ({line index: lines in its place}, mm taken out per kind). Supports may have layers of their own,
     so the heights are compared, not the layer numbers. The nozzle skips the hole; a hole over 2 mm with a
     retraction and a hop."""
-    gone = dict.fromkeys(_CUT, 0.0)
+    gone = dict.fromkeys(_CUT + ("instead",), 0.0)
 
     def kind_of(feat):
         return next((k for k in _CUT if feat.startswith(k)), None)
@@ -749,10 +768,14 @@ def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP):
     grown = {gap: [(lo, hi, s.buffer(LW / 2 + gap, 8)) for lo, hi, s in bands] for gap in {CUT_GAP, brim_gap}}
     F = f"F{cfg['travel']:g}"
 
-    def area(gap):
-        k = (z, h, gap)
+    extra = {(lo, hi): g for lo, hi, g in needless}
+
+    def area(gap, support=False):
+        k = (z, h, gap, support)
         if k not in areas:
             g = [s for lo, hi, s in grown[gap] if min(hi, z) - max(lo, z - h) > 0.01]
+            if support and (round(z - h, 4), round(z, 4)) in extra:
+                g.append(extra[(round(z - h, 4), round(z, 4))])
             u = unary_union(g) if g else None
             areas[k] = None if u is None else (u, prep(u))
         return areas[k]
@@ -785,7 +808,7 @@ def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP):
             continue
         now = st.snap()
         seg = st.feed(ln)
-        a = area(brim_gap if feat == "Brim" else CUT_GAP) if seg is not None and z is not None and feat else None
+        a = area(brim_gap if feat == "Brim" else CUT_GAP, feat == "Support") if seg is not None and z is not None and feat else None
         if a is not None:
             x0, y0, x1, y1, de = seg
             v = dict(_ARG.findall(ln.split(";")[0]))
@@ -797,6 +820,8 @@ def cut_lines(lines, d, bands, cfg, brim_gap=CUT_GAP):
                 left = sum(q - p for p, q in keep)
                 if left < s[-1] - 1e-6:
                     gone[feat] += s[-1] - left
+                    if feat == "Support" and (round(z - h, 4), round(z, 4)) in extra:
+                        gone["instead"] += min(s[-1] - left, LineString(P).intersection(extra[(round(z - h, 4), round(z, 4))]).length)
                     out = []; here = at if at is not None else (x0, y0)
                     for p, q in keep:
                         b = _at(P, s, p)

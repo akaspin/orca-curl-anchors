@@ -89,12 +89,11 @@ def points(mesh, threshold=DEFAULT_DEG, h=0.2, fw=0.42, step=0.3):
         for p in _polys(g):
             for ring in [p.exterior] + list(p.interiors):
                 L = ring.length
-                for t in np.arange(0, L, step):
-                    q = ring.interpolate(t); pts.append((q.x, q.y, zb))
+                q = shapely.get_coordinates(shapely.line_interpolate_point(ring, np.arange(0, L, step)))
+                pts.append(np.column_stack([q, np.full(len(q), zb)]))
             x0, y0, x1, y1 = p.bounds
             gx, gy = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
-            for x, y in zip(gx.ravel(), gy.ravel()):
-                if p.contains(Point(x, y)):
-                    pts.append((x, y, zb))
-    xyz = np.array(pts, float).reshape(-1, 3)
+            shapely.prepare(p); q = np.column_stack([gx.ravel(), gy.ravel()]); q = q[shapely.contains_xy(p, q)]
+            pts.append(np.column_stack([q, np.full(len(q), zb)]))
+    xyz = np.concatenate(pts) if pts else np.zeros((0, 3))
     return xyz, np.ones(len(xyz))

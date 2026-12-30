@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.2.8"
+# version = "0.3.0"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -20,7 +20,8 @@ Steps of the slicing pipeline:
                       object's slices (checked against the slices themselves). Seconds; cached
                       by geometry.
   posIroning          with supports on: the anchors are shown to Orca's support step as part of the
-  posSupportMaterial  object, so the supports are built around them; then the outlines go back.
+  posSupportMaterial  object, so the supports are built around them; then the outlines go back. Support
+                      blockers, enforcers and paint are read again here: changing them redoes this step only.
   psGCodePostProcess  the anchors are written into the G-code layer by layer, each instance's
                       block right after its start marker (its nozzle and filament; one loop or
                       one stroke per layer, the machine left as found, tagged `Anchor`; on the
@@ -33,9 +34,15 @@ Steps of the slicing pipeline:
 A panel under the 3D view shows the work and then the result, a notification repeats it after
 slicing.
 
+Which parts get anchors: those whose filament warps (_warps: the shrinkage set in its preset, or its
+softening temperature where none is set). A support blocker part or blocker paint takes the anchors
+away; an enforcer or enforcer paint asks for them on any filament, with the supports on or off; with
+them on the supports there are left out of the G-code (replace_supports, support_swap.py). Orca only tells that a part is painted, not where: the paint is read from a copy
+of the project written on the UI thread, which the panel's page is asked to reach (_Panel.on_ui).
+
 Packed as one wheel (Orca refuses a plugin folder holding both a .py and a .whl): this file is
 the package `curl_anchors`, the algorithm modules (anchor_trees, seam_lines, keels,
-gcode_anchors, overhangs, edge_chains) sit in its `core/` folder and import one
+gcode_anchors, overhangs, edge_chains, zones) sit in its `core/` folder and import one
 another as top-level modules.
 """
 import contextlib
@@ -88,6 +95,8 @@ def _no_foreign_files():
         sys.path[:] = old_path
 
 _DEFAULTS = {"enabled": True,
+             "min_shrink": 0.4,       # %, filaments that shrink less get no anchors by themselves; 0 = any filament
+             "replace_supports": True,  # where an enforcer or enforcer paint asks for anchors: no supports there
              "on_part": True,         # an edge with the part itself below gets an anchor from there
              "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
@@ -119,9 +128,15 @@ _CONFIG_UI = """
 <div class="row"><label for="enabled">Anchors</label>
   <span><input type="checkbox" id="enabled"></span>
   <span class="hint">write anti-curl anchors under the overhanging edges</span></div>
+<div class="row"><label for="min_shrink">Least shrinkage</label>
+  <span><input type="number" id="min_shrink" min="0" max="5" step="0.1"><span class="unit">%</span></span>
+  <span class="hint">filaments that shrink less get no anchors: ABS set to 99.3 % shrinks 0.7 %. With 100 % in the filament preset its softening temperature decides: 85 °C and up gets anchors. 0 = any filament. For one part or place use Orca's support blockers, enforcers and support painting</span></div>
 <div class="row"><label for="spacing">Anchor spacing</label>
   <span><input type="number" id="spacing" min="0" max="200" step="1"><span class="unit">mm</span></span>
   <span class="hint">an anchor at least this often between the ends of an edge; 0 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
+<div class="row"><label for="replace_supports">Replace supports</label>
+  <span><input type="checkbox" id="replace_supports"></span>
+  <span class="hint">with supports on: where a support enforcer or enforcer painting gets anchors, no supports are printed; off = both, the supports around the anchors</span></div>
 <div class="row"><label for="on_part">Stand on the part</label>
   <span><input type="checkbox" id="on_part"></span>
   <span class="hint">an edge with the part itself below gets an anchor from there; it leaves a scar at both ends</span></div>
@@ -138,10 +153,10 @@ _CONFIG_UI = """
 <script>
   var DEF = __DEFAULTS__;
   var $ = function (id) { return document.getElementById(id); };
-  var saved = {};
+  var KEYS = Object.keys(DEF), saved = {};
   function read() {
-    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked };
-    ["spacing", "brim_width", "brim_gap"].forEach(function (k) {
+    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked };
+    ["min_shrink", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
       c[k] = isFinite(v) && v >= 0 ? v : DEF[k];
     });
@@ -151,7 +166,8 @@ _CONFIG_UI = """
   function refresh() {
     var ctx = window.orca.getContext() || {};
     var ro = ctx.readOnly === true;
-    ["enabled", "on_part", "spacing", "brim_width", "brim_gap"].forEach(function (k) { $(k).disabled = ro; });
+    KEYS.forEach(function (k) { $(k).disabled = ro; });
+    $("replace_supports").disabled = $("min_shrink").disabled = ro || !$("enabled").checked;
     $("on_part").disabled = ro || !$("enabled").checked;
     $("spacing").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
@@ -163,13 +179,15 @@ _CONFIG_UI = """
     var c = Object.assign({}, DEF, cfg || {});
     $("enabled").checked = c.enabled !== false;
     $("on_part").checked = c.on_part !== false;
+    $("replace_supports").checked = c.replace_supports !== false;
+    $("min_shrink").value = c.min_shrink;
     $("spacing").value = c.spacing;
     $("brim_width").value = c.brim_width;
     $("brim_gap").value = c.brim_gap;
     saved = read();
     refresh();
   }
-  ["enabled", "on_part", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
+  KEYS.forEach(function (k) {
     $(k).addEventListener("input", refresh);
     $(k).addEventListener("change", refresh);
   });
@@ -193,9 +211,10 @@ _PANEL_HTML = """
 <div id="box"><div class="top"><span class="text" id="text">Curl Anchors</span><span class="pct" id="pct"></span></div>
 <div class="bar"><div class="fill" id="fill"></div></div></div>
 <script>
-  var timer = null;
+  var timer = null, asked = 0;
   function show(s) {
     if (!s) return;
+    if (s.ask && s.ask !== asked) { asked = s.ask; window.orca.postMessage({ask: s.ask}); }
     document.getElementById("text").textContent = s.text || "";
     document.getElementById("pct").textContent = s.done ? "" : Math.round(100 * (s.p || 0)) + " %";
     document.getElementById("fill").style.width = (100 * (s.p || 0)) + "%";
@@ -219,12 +238,24 @@ class _Panel:
         self.h = None
         self.state = {"p": 0.0, "text": "", "done": True, "run": 0}
         self.sent = None
+        self.job = None                     # what on_ui waits for: [number, function, "asked" | "runs" | "done", result]
+        self.jobs = 0
 
     def _ui(self):
         return getattr(getattr(orca, "host", None), "ui", None)
 
     def _on_message(self, data):            # the UI thread
         if not isinstance(data, dict) or self.h is None:
+            return
+        job = self.job
+        if "ask" in data:
+            if job is not None and data["ask"] == job[0] and job[2] == "asked":
+                job[2] = "runs"
+                try:
+                    job[3] = job[1]()
+                except Exception:
+                    traceback.print_exc()
+                job[2] = "done"
             return
         if data.get("want"):
             self.h.post(self.state)
@@ -262,6 +293,33 @@ class _Panel:
             except Exception:
                 pass
 
+    def on_ui(self, fn, cancelled=lambda: False, wait=20.0):
+        """fn() on Orca's UI thread, asked for from the slicing one; its result, or None if the page did not answer
+        in time. The way there: the page gets the number with the state and posts it back, and its messages are
+        handled on the UI thread. That thread may be waiting for the slice to stop: hence cancelled()."""
+        if self.h is None:
+            return None
+        self.jobs += 1
+        job = self.job = [self.jobs, fn, "asked", None]
+        self.state["ask"] = job[0]
+        try:
+            t = time.monotonic()
+            self.h.post(self.state)
+            while job[2] != "done":
+                if cancelled():
+                    raise _Cancelled
+                if job[2] == "asked" and time.monotonic() - t > wait:
+                    return None
+                time.sleep(0.02)
+            return job[3]
+        except _Cancelled:
+            raise
+        except Exception:
+            return None
+        finally:
+            self.job = None
+            self.state.pop("ask", None)
+
     def finish(self, text):
         self.state.update(p=1.0, text="Curl Anchors: " + text, done=True)
         if self.h is not None:
@@ -292,6 +350,62 @@ SPACING = {"PLA": 20.0, "PLA-CF": 20.0, "PLA-AERO": 20.0, "PC": 5.0, "PC-PBT": 5
            "TPU": 100.0, "TPU-AMS": 100.0, "FLEX": 100.0, "TPS": 100.0}
 
 
+def _per_filament(ctx, key):
+    """[value] of a filament setting, one per filament of the project; [] if Orca does not give it."""
+    try:
+        v = ctx.config_value(key)
+    except Exception:
+        return []
+    return [] if v is None else [t.strip().strip('"') for t in re.split("[;,]", str(v))]
+
+
+def _wall_filaments(obj):
+    """1-based filaments of the object's outer walls on its first layer; empty if not known."""
+    out = set()
+    try:
+        for r in list(obj.layers())[0].regions():
+            v = r.config_value("outer_wall_filament_id")
+            out.add(int(float(v if v is not None else r.config_value("wall_filament"))))
+    except Exception:
+        return set()
+    return out
+
+
+SOFTENS = 85.0         # deg C
+
+
+def _warps(ctx, obj, cfg):
+    """(does it need anchors, filament type) for the object's filaments. The shrinkage in the filament preset
+    decides (100 % less filament_shrink). Nearly every stock preset leaves it at 100 %, ABS too: there the softening
+    temperature does, for what builds the stress is the cooling from there down to the bed (ABS, ASA, PC and most
+    nylons 90 and up; PLA, PETG, TPU 76 and less). No filament names: a new one is judged the same way."""
+    try:
+        least = float(cfg.get("min_shrink", _DEFAULTS["min_shrink"]))
+    except (TypeError, ValueError):
+        least = _DEFAULTS["min_shrink"]
+    types = _per_filament(ctx, "filament_type")
+    if least <= 0:
+        return True, ""
+    shrink, soft = _per_filament(ctx, "filament_shrink"), _per_filament(ctx, "temperature_vitrification")
+    n = max(len(shrink), len(soft))
+    if not n:
+        return True, ""
+
+    def one(i):
+        try:
+            s = 100.0 - float(shrink[i].rstrip("%"))
+        except (IndexError, ValueError):
+            s = 0.0
+        if abs(s) > 1e-6:
+            return s >= least - 1e-6
+        try:
+            return float(soft[i]) >= SOFTENS
+        except (IndexError, ValueError):
+            return True
+    used = [i - 1 for i in sorted(_wall_filaments(obj)) if 0 < i <= n] or list(range(n))
+    return any(one(i) for i in used), "+".join(dict.fromkeys(types[i].upper() for i in used if i < len(types)))
+
+
 def _spacing(ctx, obj, cfg):
     """(mm, the filaments it was taken for): the setting, or the smallest one of the object's filaments."""
     try:
@@ -300,21 +414,17 @@ def _spacing(ctx, obj, cfg):
         v = 0.0
     if v > 0:
         return max(SPACING_MIN / 2, v), ""
-    try:
-        types = [t.strip().strip('"').upper() for t in re.split("[;,]", str(ctx.config_value("filament_type")))]
-    except Exception:
+    types = [t.upper() for t in _per_filament(ctx, "filament_type")]
+    if not types:
         return 10.0, ""
-    try:
-        used = {int(float(r.config_value("wall_filament"))) for r in list(obj.layers())[0].regions()}
-        types = [types[i - 1] for i in used if 0 < i <= len(types)] or types
-    except Exception:
-        pass                                    # all filaments of the project
+    types = [types[i - 1] for i in _wall_filaments(obj) if 0 < i <= len(types)] or types    # not known: all of them
     v, t = min((SPACING.get(t, 10.0), t) for t in types)
     return v, t
 
 
 def _object_mesh(obj):
-    """Model parts of a PrintObject through its trafo (object -> print), as one trimesh."""
+    """Model parts of a PrintObject through its trafo (object -> print), as one trimesh; how far it was
+    lifted to z = 0 is in mesh.metadata["dz"]."""
     import numpy as np
     import trimesh
     T = np.asarray(obj.trafo(), float)
@@ -330,7 +440,9 @@ def _object_mesh(obj):
     if not parts:
         return None
     mesh = trimesh.util.concatenate(parts) if len(parts) > 1 else parts[0]
-    mesh.apply_translation([0, 0, -mesh.bounds[0][2]])
+    dz = -mesh.bounds[0][2]
+    mesh.apply_translation([0, 0, dz])
+    mesh.metadata["dz"] = dz
     return mesh
 
 
@@ -365,7 +477,7 @@ def _align_to_slices(obj, mesh):
     M[:2, 3] = bb[0] - mlo * sc
     mesh.apply_transform(M)
     return dict(z=float(L.print_z), center=((bb[0] + bb[1]) / 2).tolist(), size=(bb[1] - bb[0]).tolist(),
-                scale=sc.tolist())
+                scale=sc.tolist(), M=M)
 
 
 def _geo_key(mesh):
@@ -382,7 +494,8 @@ def _summary(st, anchors):
     n, k = st["instances"], st.get("anchors") or anchors
     obj = f" on {n} objects" if n > 1 else ""
     out = f" ({st['left_out']} left out: inside another object)" if st.get("left_out") else ""
-    return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g"
+    swap = ", in place of supports" if st.get("instead", 0) > 1 else ""
+    return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g{swap}"
 
 
 def _flag(obj, key):
@@ -442,12 +555,26 @@ def _reserve(it, obj):
     return n
 
 
+def _painted(obj):
+    try:
+        return [bool(v.is_model_part() and v.is_fdm_support_painted()) for v in obj.model_object().volumes()]
+    except Exception:
+        return []
+
+
+def _copy_project(path):
+    """On the UI thread: a copy of the project -> (path, ids of its objects in order)."""
+    orca.host.plater().export_3mf_copy(path)
+    return path, [o.id() for o in orca.host.model().objects()]
+
+
 class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
     def __init__(self):
         super().__init__()
         self._objects = {}       # PrintObject id -> dict(part, body, lines, ref, index, name, edges)
         self._last = None
         self._held = set()       # PrintObject ids whose layer outlines hold the anchors right now
+        self._paint = None       # model object id -> support paint of its parts, from one copy of the project per slice
 
     def get_name(self):
         return "Curl Anchors"
@@ -465,14 +592,14 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         try:
             cfg = _cfg(self)
             if ctx.step == orca.slicing.Step.posSupportMaterial and ctx.object is not None:
-                return self._after_supports(ctx.object)
+                return self._after_supports(ctx, cfg)
             if not cfg["enabled"]:
                 return orca.ExecutionResult.skipped("Curl Anchors: disabled")
             with _no_foreign_files():
                 if ctx.step == orca.slicing.Step.posSlice and ctx.object is not None:
                     return self._on_slice(ctx, cfg)
                 if ctx.step == orca.slicing.Step.posIroning and ctx.object is not None:
-                    return self._before_supports(ctx.object, cfg)
+                    return self._before_supports(ctx, cfg)
                 if ctx.step == orca.slicing.Step.psGCodePostProcess and ctx.gcode_path:
                     return self._on_gcode(ctx, cfg)
             return orca.ExecutionResult.success()
@@ -488,7 +615,7 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             return orca.ExecutionResult.failure(orca.PluginResult.FatalError, "Curl Anchors failed:\n" + tb)
 
     def _on_slice(self, ctx, cfg):
-        import anchor_trees
+        import numpy as np
         obj = ctx.object
         pr = getattr(ctx, "print", None)
         ids = [o.id() for o in pr.objects()] if pr is not None else []
@@ -511,47 +638,174 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         ref = _align_to_slices(obj, mesh)
         if ref is None:
             return orca.ExecutionResult.skipped("Curl Anchors: no slices to align to")
-        gap, plastic = _spacing(ctx, obj, cfg)
-        stand = bool(cfg["on_part"]) and not (_has_supports(obj) and _flag(obj, "support_on_build_plate_only"))
-        key = f"{_geo_key(mesh)}-{gap:g}-{stand:d}"
-        t = time.time()
-        if key not in _CACHE:
-            with contextlib.redirect_stdout(io.StringIO()):             # the fit prints per point
-                body, lines, info = anchor_trees.build_object(mesh, {**anchor_trees.P, "spacing": gap, "on_part": stand}, log=lambda *_: None, progress=note)
-            _CACHE[key] = (body, lines, info)
-        body, lines, info = _CACHE[key]
         try:
             name = obj.model_object().name
         except Exception:
             name = None
-        self._objects[obj.id()] = dict(part=mesh, body=body, lines=lines, bodies=info.get("bodies"), ref=ref,
-                                       index=index, name=name,
-                                       anchors=len(lines), too_many=info.get("too_many", 0))
-        note(1.0, f"{len(lines)} anchors")
-        return orca.ExecutionResult.success(
-            f"Curl Anchors: object {obj.id()}: seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
-            f"lower than 1 mm {info.get('low', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
-            f"spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm, {time.time() - t:.1f} s")
+        T = np.asarray(obj.trafo(), float)
+        L = np.eye(4); L[2, 3] = mesh.metadata["dz"]
+        it = self._objects[obj.id()] = dict(part=mesh, ref=ref, index=index, name=name, frame=ref.pop("M") @ L @ T,
+                                            key=None, body=None, lines=[], bodies=None, anchors=0, too_many=0)
+        t = time.time()
+        it["zones"] = self._zones(obj, it, note, cancelled)
+        it["fresh"] = True
+        text = self._choose(ctx, it, cfg, note)
+        note(1.0, f"{it['anchors']} anchors")
+        return orca.ExecutionResult.success(f"Curl Anchors: object {obj.id()}: {text}, {time.time() - t:.1f} s")
 
-    def _before_supports(self, obj, cfg):
+    def _zones(self, obj, it, note, cancelled):
+        """(forbidden, asked for): the support blockers and enforcers of the object, parts and paint."""
+        import numpy as np
+        import trimesh
+        import zones as Z
+        solid, paint = {Z.BLOCK: [], Z.ENFORCE: []}, {Z.BLOCK: [], Z.ENFORCE: []}
+        try:
+            mo = obj.model_object()
+            vols = list(mo.volumes())
+        except Exception:
+            return Z.Zone(), Z.Zone()
+        for v in vols:
+            kind = next((k for k, f in ((Z.BLOCK, "is_support_blocker"), (Z.ENFORCE, "is_support_enforcer"))
+                         if getattr(v, f, lambda: False)()), None)
+            if kind is None:
+                continue
+            m = v.mesh()
+            m = trimesh.Trimesh(np.asarray(m.vertices(), float), np.asarray(m.triangles(), np.int64), process=True)
+            m.apply_transform(it["frame"] @ np.asarray(v.matrix(), float))
+            solid[kind].append(m)
+        marks = _painted(obj)
+        it["unread"] = False
+        if any(marks):
+            note(0.0, "reading the support painting")
+            parts = self._read_paint(cancelled).get(mo.id())
+            if parts is None or len(parts) != len(vols):
+                it["unread"] = True
+            else:
+                for v, p, on in zip(vols, parts, marks):
+                    M = it["frame"] @ np.asarray(v.matrix(), float)
+                    for kind in paint if on else ():
+                        if kind in p:
+                            paint[kind].append(p[kind] @ M[:3, :3].T + M[:3, 3])
+        return tuple(Z.Zone(solid[k], np.concatenate(paint[k]) if paint[k] else None) for k in (Z.BLOCK, Z.ENFORCE))
+
+    def _read_paint(self, cancelled):
+        """{model object id: [{state: facets} per part]}, read once per slice; {} if it could not be had."""
+        import zones as Z
+        if self._paint is None:
+            path = os.path.join(str(orca.host.plugin.storage()), "paint.3mf")     # told only to a step, not to the page
+            got = _PANEL.on_ui(lambda: _copy_project(path), cancelled)
+            self._paint = {}
+            if got is not None:
+                path, ids = got
+                try:
+                    parts = Z.read_paint(path)
+                finally:
+                    os.remove(path)
+                if len(parts) == len(ids):
+                    self._paint = dict(zip(ids, parts))
+        return self._paint
+
+    def _choose(self, ctx, it, cfg, note):
+        """The anchors of one object by its filament and zones -> what was done, for the log. The search is cached by
+        geometry; blockers only leave out what it found."""
+        import anchor_trees
+        import trimesh
+        obj = ctx.object
+        no, ask = it["zones"]
+        supports = _has_supports(obj)
+        warps, plastic = _warps(ctx, obj, cfg)
+        gap, _ = _spacing(ctx, obj, cfg)
+        stand = bool(cfg["on_part"]) and not (supports and _flag(obj, "support_on_build_plate_only"))
+        swap = bool(cfg["replace_supports"]) and supports and bool(ask)
+        key = (warps, gap, stand, swap, no.key(), ask.key())
+        if it["key"] == key:
+            return "nothing changed"
+        it.update(key=key, body=None, lines=[], bodies=None, anchors=0, too_many=0, why="", instead=None)
+        if not warps and not ask:
+            it["why"] = f"{plastic or 'this filament'} hardly shrinks"
+            return it["why"]
+
+        def search(keep=None, tag=""):
+            k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{tag}"
+            if k not in _CACHE:
+                more = {} if keep is None else {"keep": keep}
+                with contextlib.redirect_stdout(io.StringIO()):         # the fit prints per point
+                    _CACHE[k] = anchor_trees.build_object(it["part"], {**anchor_trees.P, "spacing": gap, "on_part": stand},
+                                                          log=lambda *_: None, progress=note, **more)
+            return _CACHE[k]
+        body, lines, info = search() if warps else search(ask.has, ask.key())
+        if info.get("too_many") and warps and ask:           # a lattice: only what was asked for
+            body, lines, info = search(ask.has, ask.key())
+        bodies = info.get("bodies")
+        left = 0
+        if no and body is not None:
+            stay = [not no.has(q) for q in lines]
+            left = stay.count(False)
+            if left:
+                lines = [q for q, s in zip(lines, stay) if s]
+                bodies = [b for b, s in zip(bodies, stay) if s] if bodies else None
+                real = [b for b in bodies or [] if b is not None]
+                body = (trimesh.boolean.union(real, engine="manifold") if len(real) > 1 else real[0]) if real else None
+        if left and body is None:
+            it["why"] = "blocked by the support blockers"
+        elif body is None and ask and not warps:
+            it["why"] = "no edge that curls in the support enforcers"
+        if swap and body is not None:
+            it["instead"] = dict(lines=[q for q in lines if not warps or ask.has(q)], zone=ask, reach=min(gap, 10.0))
+        it.update(body=body, lines=lines, bodies=bodies, anchors=len(lines), too_many=info.get("too_many", 0))
+        return (f"seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
+                f"lower than 1 mm {info.get('low', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
+                f"blocked {left}, {'all edges' if warps else 'enforced only'}, {'in place of supports, ' if it['instead'] else ''}spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm")
+
+    def _again(self, ctx, cfg, zones):
+        """The filament or the zones may have changed after posSlice: choose anew. True if the anchors changed."""
+        obj = ctx.object
+        it = self._objects.get(obj.id())
+        if not it or "frame" not in it or not cfg["enabled"]:
+            return False
+        cancelled = getattr(ctx, "cancelled", lambda: False)
+
+        def note(p, text):
+            if cancelled():
+                raise _Cancelled
+            _PANEL.progress(0.9 * p, text)
+        if zones:
+            it["zones"] = self._zones(obj, it, note, cancelled)
+        old = it["key"]
+        self._choose(ctx, it, cfg, note)
+        return it["key"] != old
+
+    def _before_supports(self, ctx, cfg):
         """Walls and infill are done, supports are next: show them the anchors as part of the object, so
         that Orca builds the supports around the anchors."""
+        obj = ctx.object
         it = self._objects.get(obj.id())
+        if it and not it.get("fresh"):
+            with _no_foreign_files():
+                self._again(ctx, cfg, zones=True)
+            it["fresh"] = True
         if not it or it["body"] is None or not _has_supports(obj):
             return orca.ExecutionResult.success()
         self._held.add(obj.id())
         n = _reserve(it, obj)
         return orca.ExecutionResult.success(f"Curl Anchors: supports keep clear of the anchors on {n} layers")
 
-    def _after_supports(self, obj):
-        """The outlines go back: brim and G-code read them too."""
+    def _after_supports(self, ctx, cfg):
+        """The outlines go back: brim and G-code read them too. A change of blockers, enforcers or paint redoes only
+        this step, so they are read again unless posSlice has just done it."""
+        obj = ctx.object
         held = obj.id() in self._held
         if held:
             for layer in obj.layers():
                 layer.make_slices()
             self._held.discard(obj.id())
-        if obj.id() in self._objects:       # False: only the supports were redone, without posIroning
-            self._objects[obj.id()]["clear"] = held
+        it = self._objects.get(obj.id())
+        if it:
+            changed = False
+            if not it.pop("fresh", False):
+                with _no_foreign_files():
+                    changed = self._again(ctx, cfg, zones=True)
+            it["clear"] = held and not changed       # False: the supports do not know these anchors
         return orca.ExecutionResult.success("Curl Anchors: layer outlines put back" if held else "")
 
     def _on_gcode(self, ctx, cfg):
@@ -564,8 +818,9 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         anchors = sum(o["anchors"] for o in items if o["body"] is not None)
         if not any(o["body"] is not None for o in items):
             lat = max((o.get("too_many", 0) for o in items), default=0)
+            why = list(dict.fromkeys(o["why"] for o in items if o.get("why")))
             self._last = (f"no anchors: {lat} overhang edges, a lattice or a texture" if lat else
-                          "no edges to anchor")
+                          "no anchors: " + ", ".join(why) if why else "no edges to anchor") + self._warn()
             _PANEL.finish(self._last)
             return orca.ExecutionResult.success("Curl Anchors: nothing to anchor")
         if _RAFT.search(text):               # the anchors stand on the bed, a raft is in their way
@@ -591,15 +846,24 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
                 f.write("\n".join(out) + "\n")
         self._last = _summary(st, anchors)
-        if st.get("cut") and any(o.get("clear") is False for o in items):
+        if st.get("cut", 0) > 1 and any(o.get("clear") is False for o in items):
             self._last += "; supports were changed on their own and are cut around the anchors"
+        self._last += self._warn()
         _PANEL.finish(self._last)
         return orca.ExecutionResult.success("Curl Anchors: " + "; ".join(msg))
 
+    def _warn(self):
+        return "; the support painting could not be read and was left out" if any(o.get("unread") for o in self._objects.values()) else ""
+
     def on_lifecycle_event(self, event, context):
         # SlicingJobComplete comes on the UI thread: a notification is safe there (not from the step)
-        ev = getattr(getattr(orca, "LifecycleEvent", None), "SlicingJobComplete", None)
-        if event != ev:
+        events = getattr(orca, "LifecycleEvent", None)
+        if events is not None and event == getattr(events, "SliceStarted", None):      # on the slicing thread, before its steps
+            self._paint = None
+            for o in self._objects.values():
+                o.pop("fresh", None)
+            return
+        if event != getattr(events, "SlicingJobComplete", None):
             return
         line, self._last = self._last, None
         ui = getattr(getattr(orca, "host", None), "ui", None)

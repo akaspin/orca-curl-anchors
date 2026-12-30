@@ -12,6 +12,7 @@ it sits on the surface (sphere centred on the line) and welds to the part.
 """
 from __future__ import annotations
 import numpy as np
+import tri_tree
 
 # Defaults of BambuStudio organic tree support (src/libslic3r, see memory design/anchor-trees.md):
 P = dict(
@@ -186,10 +187,9 @@ def draw(mesh, branches, p=P):
 
 def outline(mesh):
     """Top-view outline of the part: union of the projected triangles."""
-    from shapely.geometry import Polygon
-    from shapely.ops import unary_union
-    tri = [Polygon(t[:, :2]) for t in mesh.triangles if Polygon(t[:, :2]).area > 1e-9]
-    return unary_union(tri).buffer(1e-4)
+    import shapely
+    tri = shapely.polygons(np.asarray(mesh.triangles)[:, :, :2])
+    return shapely.union_all(tri[shapely.area(tri) > 1e-9]).buffer(1e-4)
 
 
 def tip_points(line, p=P):
@@ -239,7 +239,7 @@ def fit_drop(mesh, out, tip, p=P):
             far = np.linalg.norm(ax - tip, axis=1) - rr > p["free"]      # past the weld zone
             if not far.any():
                 continue
-            sd = trimesh.proximity.signed_distance(mesh, ax[far])          # > 0 inside the part
+            sd = tri_tree.signed_distance(mesh, ax[far])          # > 0 inside the part
             if np.all(-sd >= rr[far] + p["gap"]):
                 return c, R
     return None
@@ -288,6 +288,7 @@ def fit_tip(mesh, out, tip, p=P):
     dist = np.linalg.norm(cand - tip[:2], axis=1)
     ts = np.linspace(0, 1, 24)
     margin = {}                                   # (R index, cand index) -> min(clear - rr) or None
+    held = {}                                     # R - overhang -> which candidates keep the drop under the part
     axes = {}                                     # cand index -> (axis points, their signed distance)
 
     def margins(ri, idx):
@@ -297,7 +298,7 @@ def fit_tip(mesh, out, tip, p=P):
             # the axis of a drop and its distance to the part do not depend on R: one query per
             # candidate for every radius (was one per radius, ~20x the queries on a tall part)
             ax = [tip[None, :] * (1 - ts[:, None]) + np.r_[cand[k], 0.0][None, :] * ts[:, None] for k in new]
-            sd = trimesh.proximity.signed_distance(mesh, np.vstack(ax))      # > 0 inside the part
+            sd = tri_tree.signed_distance(mesh, np.vstack(ax))      # > 0 inside the part
             for j, k in enumerate(new):
                 axes[k] = (ax[j], sd[j * len(ts):(j + 1) * len(ts)])
         R = rs[ri]; rr = r0 + (R - r0) * ts
@@ -313,7 +314,10 @@ def fit_tip(mesh, out, tip, p=P):
                 sh = _shrunk(out, R - ov)
                 if sh.is_empty:
                     continue
-                ok = shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
+                key = round(float(R - ov), 4)
+                if key not in held:
+                    held[key] = shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
+                ok = held[key]
                 side = np.degrees(np.arctan2(dist + R - r0, zt))  # far side of the drop from vertical
                 idx = np.nonzero(ok & (side <= p["max_side"]))[0]
                 if not len(idx):
@@ -341,10 +345,11 @@ def _below(mesh, pts):
     z = np.full(len(pts), np.nan); nz = np.full(len(pts), np.nan)
     if len(pts):
         hit, ray, tri = mesh.ray.intersects_location(pts, np.tile([0.0, 0.0, -1.0], (len(pts), 1)))
-        for h, r, t in zip(hit, ray, tri):
-            up = mesh.face_normals[t][2]                    # only what faces up: the ray may start in the part
-            if h[2] > 0.1 and up > 1e-3 and not h[2] <= z[r]:
-                z[r] = h[2]; nz[r] = up
+        if not len(tri):
+            return z, nz
+        up = tri_tree.of(mesh).normals[tri, 2]; k = np.nonzero((hit[:, 2] > 0.1) & (up > 1e-3))[0]      # only what faces up: the ray may start in the part
+        k = k[np.lexsort((np.arange(len(k)), -hit[k, 2], ray[k]))]; r, first = np.unique(ray[k], return_index=True)
+        z[r] = hit[k[first], 2]; nz[r] = up[k[first]]
     return z, nz
 
 
@@ -411,7 +416,7 @@ def fit_foot(mesh, out, tip, p=P):
     zm = z0 + h / 2; r0, rf = p["tip_r"], p["foot_r"]
     up = np.stack([np.stack([tip[i] + (c - tip[i]) * u for c in cs]) for i, cs in enumerate((C[:, 0], C[:, 1], zm))], -1)
     dn = np.stack([np.repeat(C[:, :1], k, 1), np.repeat(C[:, 1:], k, 1), zm[:, None] + (z0 - zm)[:, None] * u], -1)
-    sd = -trimesh.proximity.signed_distance(mesh, np.concatenate([up, dn], 1).reshape(-1, 3)).reshape(len(C), 2 * k)
+    sd = -tri_tree.signed_distance(mesh, np.concatenate([up, dn], 1).reshape(-1, 3)).reshape(len(C), 2 * k)
     far = np.linalg.norm(up - tip, axis=2)
     most = np.minimum(p["belly"], rf + h / 2 * np.tan(np.radians(20.0)))
     for R in np.r_[np.arange(p["belly"], rf, -0.3), rf]:
@@ -538,26 +543,30 @@ MAX_LINES = 1000   # anchor lines of one object above which it is taken for a la
                    # (projects: up to ~200; the desiccant core lattice: 6470, hours of fitting, 10+ GB)
 
 
-def open_below(mesh, line, n=5, drop=0.25):
-    """Whether the anchor of this line can reach the bed: straight down from some point of the
+def open_below(mesh, lines, n=5, drop=0.25):
+    """For each line, whether its anchor can reach the bed: straight down from some point of the
     line (just under it) nothing of the part is hit above the bed. A ceiling of a hole or a ledge
     over a lower ledge has the part under it: an anchor there would stand on the part, not on the
     bed (in a lattice hundreds of such ceilings, each one fitted for seconds)."""
-    Q = np.asarray(line, float)
-    L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
-    # not the very ends: there the ray may run along the side of what is below
-    t = L[-1] * (np.arange(n) + 0.5) / n if L[-1] > 0 else np.zeros(1)
-    pts = np.column_stack([np.interp(t, L, Q[:, k]) for k in range(3)])
-    pts = pts[pts[:, 2] > drop + 0.05]
-    if not len(pts):
-        return True                           # at the bed already
-    return not np.isfinite(covered(mesh, pts, drop)[0]).all()
+    pts, of = [np.zeros((0, 3))], [np.zeros(0, int)]
+    for i, line in enumerate(lines):
+        Q = np.asarray(line, float)
+        L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+        # not the very ends: there the ray may run along the side of what is below
+        t = L[-1] * (np.arange(n) + 0.5) / n if L[-1] > 0 else np.zeros(1)
+        q = np.column_stack([np.interp(t, L, Q[:, k]) for k in range(3)]); q = q[q[:, 2] > drop + 0.05]
+        pts.append(q); of.append(np.full(len(q), i))
+    pts, of = np.concatenate(pts), np.concatenate(of); opened = np.ones(len(lines), bool)          # no point left: at the bed already
+    opened[of] = False
+    for k in range(0, len(pts), 20000):                                                            # all lines in a few queries
+        opened[of[k:k + 20000][~np.isfinite(covered(mesh, pts[k:k + 20000], drop)[0])]] = True
+    return opened
 
 
-def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None):
+def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None, keep=None):
     """Everything for one part (bed at z=0): where the slicer's support detection sees overhangs
     (overhangs.py; model=True: the shrink model's lift instead, minutes) -> seams and intermediate
-    lines -> the raw anchor shape. progress(share, text) is told how far it got.
+    lines -> the raw anchor shape. progress(share, text) is told how far it got. keep(line): only these lines.
     Returns (body or None, [line Nx3], info dict); info["bodies"]: each line's own anchor or None."""
     note = progress or (lambda *_: None)
     note(0.0, "finding the edges that curl up")
@@ -565,7 +574,7 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     import trimesh
     from keels import keels as find_keels, rims as find_rims
     from seam_lines import seams as find_seams, anchors as find_lines
-    t0 = time.time()
+    t0 = time.time(); tri_tree.of(mesh)                 # from here on the mesh casts its rays through the box tree
     a = a or grid_step(mesh)
     if model:
         from curl_sim3d import simulate
@@ -582,7 +591,9 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     lines += ke                                                 # smooth undersides: no edge to run a seam along
     low = [q for q in lines if q[:, 2].max() <= p["min_h"]]     # 1 mm and lower: no anchor (user, 2026-12-06)
     lines = [q for q in lines if q[:, 2].max() > p["min_h"]]
-    opened = [open_below(mesh, q) for q in lines]
+    if keep is not None:
+        lines = [q for q in lines if keep(q)]
+    opened = open_below(mesh, lines)
     over = [q for q, o in zip(lines, opened) if not o]          # the part itself is below
     lines = [q for q, o in zip(lines, opened) if o]
     if len(lines) > MAX_LINES:              # a lattice or a texture: every cell is an overhang

@@ -53,6 +53,8 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Setting | Default | Meaning |
 |---|---|---|
 | Anchors | on | write the anchors |
+| Least shrinkage | 0.4 % | a filament that shrinks less gets no anchors by itself, see [Which parts get anchors](#which-parts-get-anchors); 0 = any filament |
+| Replace supports | on | with supports on: where an enforcer or enforcer painting gets anchors, no supports are printed; off = both |
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
@@ -60,6 +62,21 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 
 The part's own brim is OrcaSlicer's usual setting; where an anchor stands in it (or in a skirt), the brim is cut out around the anchor. The anchors print at 40 mm/s, 30 on the first
 layer; their retraction, z-hop, travel speed and accelerations come from the printer and process profiles.
+
+## Which parts get anchors
+
+Only parts of a filament that shrinks. The plugin looks at the shrinkage in the filament preset (Filament settings,
+Shrinkage XY): 99.3 % for ABS means it shrinks by 0.7 %, and that is over the least shrinkage of 0.4 %. Most stock presets
+leave it at 100 %, ABS included; then the softening temperature of the preset decides, 85 °C and up gets anchors
+(ABS, ASA, PC, most nylons do; PLA, PETG and TPU do not). Parts of different filaments on one plate are judged each by its own.
+
+For one part or one place use OrcaSlicer's own support tools; they work with supports switched off too:
+
+- **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: no anchors there.
+- **Support enforcer** or **enforcer painting**: anchors there on any filament, PLA too, wherever the plugin finds an
+  edge that curls. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
+
+An anchor belongs to the place when at least half of its edge line does.
 
 ## How it works
 
@@ -118,6 +135,10 @@ another filament: the anchors keep the filament of the part's walls.
 An anchor has no interface layers and no gap, neither at the top nor at the bottom. A support carries from below and
 has to come off clean, so it may stand a little apart; an anchor pulls the edge down and holds only where it is
 fused to it, in the same plastic.
+
+Where a support enforcer or enforcer painting gets anchors, they come in place of the supports: an anchor often does the job
+better. Supports are taken out of the G-code there up to 10 mm from an anchor. What also carries an unmarked overhang
+stays, a common trunk for one. Untick Replace supports to have both.
 
 The supports go around the anchors only when the object is sliced from scratch. If supports are switched on, painted or changed after slicing,
 OrcaSlicer redoes only the supports and builds them straight through the anchors. The plugin then only cuts them out of
