@@ -4,7 +4,8 @@ An OrcaSlicer plugin against corner and edge curl on materials that shrink (ABS,
 
 Shrinkage lifts the edges that hang over the bed. The plugin finds those edges where the slicer's
 own support detection sees overhangs; a smooth round underside, such as a lying cylinder, gets them
-along its lowest line, and a wide flat one with rounded rims, such as a tray on a stem, around the flat. Under each one it prints a thin drop-shaped tie: the tip
+along its lowest line, and a wide flat one with rounded rims, such as a tray on a stem, around the flat. A nearly flat
+underside that rises from the bed (5 to 30 degrees) gets ties across the slope as well as along its far edge. Under each one it prints a thin drop-shaped tie: the tip
 on the part's edge, the bulb on the bed, with a brim around the bulb. An edge with the part itself below,
 such as a shelf over a shelf, gets a tie that stands on the part. The ties go straight into
 the G-code as their own line type, `Anchor`, so the model and the 3MF stay untouched.
@@ -72,9 +73,10 @@ leave it at 100 %, ABS included; then the softening temperature of the preset de
 
 For one part or one place use OrcaSlicer's own support tools; they work with supports switched off too:
 
-- **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: no anchors there.
+- **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: no anchors there; they are not calculated either, so blockers
+  also save time on a part with many edges.
 - **Support enforcer** or **enforcer painting**: anchors there on any filament, PLA too, wherever the plugin finds an
-  edge that curls. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
+  edge that curls, on small shelves as well. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
 
 An anchor belongs to the place when at least half of its edge line does.
 
@@ -85,7 +87,8 @@ Three steps of the slicing pipeline:
 1. After slicing (`posSlice`), per object: the mesh goes through the slicer's overhang
    detection layer by layer, the curling edges are turned into seams with intermediate lines
    between them, and the anchor shape is built and checked against the object's slices. An edge
-   1 mm high or lower gets no anchor; an object with over 1000 edges left is taken for a lattice or a texture
+   1 mm high or lower gets no anchor; an overhang that sticks out less than 1.5 mm (the lip of a groove, a thread, a marking)
+   gets none either unless an enforcer asks for it; an object with over 1000 edges left is taken for a lattice or a texture
    and gets none. This takes seconds to a few minutes per object and is cached by geometry.
 2. With supports on, right before they are built (`posIroning`): the places of the anchors are added to
    the layer outlines the supports are built from, and taken out again after them (`posSupportMaterial`).

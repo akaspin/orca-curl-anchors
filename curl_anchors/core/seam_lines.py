@@ -6,7 +6,8 @@ surface (overhang, chamfer, fillet, round end) and where the shrink model predic
 Only convex edges: a re-entrant (concave) edge is an inner corner, not a seam. An anchor holds a
 slope from its base along its length, so a seam runs on rising edges (slope >= flat_deg); a flat
 edge is a seam only under a near-horizontal overhang (face normal z <= steep_nz: cantilever,
-wing). A long flat edge of a moderate slope is held by intermediate seams (`anchors`). Edges lying on the bed (both ends z < zbed) are not seams. Consecutive accepted segments of one
+wing). A long flat edge of a moderate slope is held by intermediate seams (`anchors`), and so is a
+nearly flat slope (5-30 deg) that rises from the bed: its edge anchor comes only with the last layers. Edges lying on the bed (both ends z < zbed) are not seams. Consecutive accepted segments of one
 edge chain merge into one polyline."""
 import numpy as np
 from scipy.spatial import cKDTree
@@ -266,7 +267,8 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         if not geo_only and (flift[fk] >= T).sum() < 3:
             continue
         nzm = np.median(MN[fk][:, 2])
-        if nzm <= steep_nz:  # near-horizontal overhang: held by its flat edge seams, no cross lines
+        shallow = nzm <= steep_nz  # near-horizontal: held by its flat edge seams, cross lines only where it rises from the bed
+        if nzm <= -0.9962:         # flatter than 5 deg: a ceiling, not a slope
             continue
         sub = m.submesh([fk], append=True)
         # boundary of the surface: original edges with the surface on one side only. Upper boundary
@@ -353,7 +355,10 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                 foot, top = best[0], best[best[:, 2].argmax()]
                 if top[2] - foot[2] < min_h + 0.05:  # 1 mm and lower: too low
                     continue  # too low an anchor: none at all
-                if np.degrees(np.arctan2(top[2] - foot[2], np.linalg.norm((top - foot)[:2]) + 1e-9)) < flat_deg:
+                if shallow:
+                    if foot[2] > zbed:
+                        continue
+                elif np.degrees(np.arctan2(top[2] - foot[2], np.linalg.norm((top - foot)[:2]) + 1e-9)) < flat_deg:
                     continue  # does not rise: not a vertical
                 if foot[2] > zbed + 0.5:  # base must stand on the bed or on material going down to it
                     probe = foot + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])

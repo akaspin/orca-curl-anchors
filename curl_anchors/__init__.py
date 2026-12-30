@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.3.0"
+# version = "0.3.1"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -707,7 +707,7 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
 
     def _choose(self, ctx, it, cfg, note):
         """The anchors of one object by its filament and zones -> what was done, for the log. The search is cached by
-        geometry; blockers only leave out what it found."""
+        geometry, every anchor by its line; what the blockers forbid is not built."""
         import anchor_trees
         import trimesh
         obj = ctx.object
@@ -726,18 +726,22 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             return it["why"]
 
         def search(keep=None, tag=""):
-            k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{tag}"
+            k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{tag}-{ask.key() if ask else ''}"
             if k not in _CACHE:
-                more = {} if keep is None else {"keep": keep}
+                made = _CACHE.setdefault(f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-made", {})
                 with contextlib.redirect_stdout(io.StringIO()):         # the fit prints per point
                     _CACHE[k] = anchor_trees.build_object(it["part"], {**anchor_trees.P, "spacing": gap, "on_part": stand},
-                                                          log=lambda *_: None, progress=note, **more)
+                                                          log=lambda *_: None, progress=note, keep=keep, made=made, asked=ask.has if ask else None)
             return _CACHE[k]
-        body, lines, info = search() if warps else search(ask.has, ask.key())
+        def asked(q):
+            return ask.has(q) and not (no and no.has(q))
+
+        free = (lambda q: not no.has(q)) if no else None
+        body, lines, info = search(free, f"no {no.key()}" if no else "") if warps else search(asked, f"{ask.key()} no {no.key()}")
         if info.get("too_many") and warps and ask:           # a lattice: only what was asked for
-            body, lines, info = search(ask.has, ask.key())
+            body, lines, info = search(asked, f"{ask.key()} no {no.key()}")
         bodies = info.get("bodies")
-        left = 0
+        left = 0                                             # an anchor on the part may stand in a blocker its edge is not in
         if no and body is not None:
             stay = [not no.has(q) for q in lines]
             left = stay.count(False)
@@ -746,16 +750,18 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
                 bodies = [b for b, s in zip(bodies, stay) if s] if bodies else None
                 real = [b for b in bodies or [] if b is not None]
                 body = (trimesh.boolean.union(real, engine="manifold") if len(real) > 1 else real[0]) if real else None
-        if left and body is None:
+        if no and body is None and info.get("held") and not info.get("too_many"):
             it["why"] = "blocked by the support blockers"
+        elif body is None and warps and info.get("small") and not lines:
+            it["why"] = f"only shelves narrower than {anchor_trees.P['shelf']:g} mm"
         elif body is None and ask and not warps:
             it["why"] = "no edge that curls in the support enforcers"
         if swap and body is not None:
             it["instead"] = dict(lines=[q for q in lines if not warps or ask.has(q)], zone=ask, reach=min(gap, 10.0))
         it.update(body=body, lines=lines, bodies=bodies, anchors=len(lines), too_many=info.get("too_many", 0))
         return (f"seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
-                f"lower than 1 mm {info.get('low', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
-                f"blocked {left}, {'all edges' if warps else 'enforced only'}, {'in place of supports, ' if it['instead'] else ''}spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm")
+                f"lower than 1 mm {info.get('low', 0)}, on small shelves {info.get('small', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
+                f"blocked {left + info.get('held', 0) if no and warps else left}, {'all edges' if warps else 'enforced only'}, {'in place of supports, ' if it['instead'] else ''}spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm")
 
     def _again(self, ctx, cfg, zones):
         """The filament or the zones may have changed after posSlice: choose anew. True if the anchors changed."""

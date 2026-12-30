@@ -122,3 +122,60 @@ def test_nothing_is_printed_on_nothing():
     assert st["blocks"] and run(loose)[1]["length"] == 0
     x = lambda out: max(float(q.split("X")[1].split()[0]) for q in "\n".join(out).split("; ANCHOR_START", 1)[1].splitlines() if q.startswith("G1 X"))
     assert len(a) == len(b) and x(a) == x(b)
+
+
+def test_only_the_anchors_that_stay_are_built(monkeypatch):
+    """What `keep` leaves out is not built, and a line that comes back does not build the others again."""
+    import trimesh
+    part = trimesh.util.concatenate([trimesh.creation.box((20, 10, 8), trimesh.transformations.translation_matrix((0, 0, 4)))])
+    part = trimesh.boolean.union([part, trimesh.creation.box((20, 20, 3), trimesh.transformations.translation_matrix((0, 5, 9)))], engine="manifold")
+    built = []; real = A.anchor
+    monkeypatch.setattr(A, "anchor", lambda mesh, line, *a, **k: built.append(line) or real(mesh, line, *a, **k))
+    quiet = dict(log=lambda *_: None)
+    body, lines, info = A.build_object(part, **quiet); every = len(built)
+    assert every > 1 and info["held"] == 0
+    built.clear(); made = {}; left = lambda q: q[:, 0].mean() < -5
+    b1, l1, i1 = A.build_object(part, keep=left, made=made, **quiet)
+    assert 0 < len(built) == len(l1) < every and i1["held"] == every - len(l1)
+    n = len(built); b2, l2, _ = A.build_object(part, made=made, **quiet)
+    assert len(built) == every and len(built) - n == every - len(l1)
+    assert len(l2) == len(lines) and b2.volume == pytest.approx(body.volume, rel=1e-6)
+    A.build_object(part, keep=lambda q: False, made=made, **quiet); assert len(built) == every
+
+
+@pytest.mark.parametrize("deg", [12, 22, 32])
+def test_under_a_steep_wall_the_anchor_stays_under_the_part(deg):
+    """A wall leaning out leaves little room under its edge: the anchor is fitted there all the same, not outside the
+    outline, where nothing is printed (dodecahedron heads, 2026-12-30: curtains came out as scraps in the air)."""
+    from shapely.geometry import Polygon
+    h, w = 16.0, 30.0; d = h * np.tan(np.radians(deg))
+    part = T.creation.extrude_polygon(Polygon([(0, 0), (20, 0), (20 + d, h), (20 + d, h + 4), (0, h + 4)]), w)
+    part.apply_transform([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]]); part.fix_normals()
+    out = A.outline(part)
+    for tip in ((20 + d, w / 2, h), (20 + d, w / 4, h)):
+        f = A.fit_tip(part, out, np.array(tip))
+        assert f is not None and f[2] == 0
+        assert out.buffer(1e-3).contains(__import__("shapely").Point(*f[0]).buffer(f[1]))
+
+
+@pytest.mark.parametrize("out, built", [(0.6, False), (1.4, False), (1.7, True), (4.0, True)])
+def test_a_small_shelf_takes_no_anchors_unless_asked_for(out, built):
+    """User, 2026-12-30: very short, very small shelves are ignored where no support enforcer asks for anchors."""
+    m = join(at((20, 20, 10), (0, 0, 5)), at((20 + 2 * out, 20 + 2 * out, 5), (0, 0, 12.5)))
+    quiet = dict(log=lambda *_: None)
+    body, lines, i = A.build_object(m, **quiet)
+    assert (body is not None) is built and (i["small"] == 0) is built
+    asked = lambda q: np.asarray(q)[:, 0].min() > 10                # one side of the plate is painted
+    body, lines, i = A.build_object(m, asked=asked, **quiet)
+    assert body is not None and lines
+    if not built:
+        assert all(asked(q) for q in lines) and i["small"] > 0
+
+
+def test_a_narrow_chamfer_on_the_bed_keeps_its_anchors():
+    """Its edge comes off the bed: not a shelf."""
+    import overhangs as O
+    m = join(at((20, 20, 10), (0, 0, 5)), at((23, 23, 5), (0, 0, 7.5)))
+    q = [np.array([[10., 0, 0], [11., 0, 1.2]]), np.array([[11.5, -5, 5], [11.5, 5, 5]])]
+    assert O.small_shelves(m, q, 2.0).tolist() == [False, True] and O.small_shelves(m, q, 1.4).tolist() == [False, False]
+    assert O.small_shelves(m, [], 2.0).tolist() == [] and not O.small_shelves(at((9, 9, 9), (0, 0, 4.5)), q[1:]).any()

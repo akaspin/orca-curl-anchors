@@ -373,3 +373,27 @@ def test_the_z_offset_moves_the_anchor_with_the_part():
     a, _ = G.anchor_gcode(lines, [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(0, 0))
     b, _ = G.anchor_gcode(lines + ["; z_offset = 0.05"], [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(0, 0))
     assert z(b)[0] == pytest.approx(z(a)[0] + .05)
+
+
+def test_a_curtain_that_thins_out_stays_whole():
+    """A thick place, a neck of 0.3 mm, a thick place: the neck is printed too, clear of the part."""
+    from shapely.geometry import box, LineString
+    from shapely.ops import unary_union
+    part, seen = box(0, 0, 40, 10), box(0, 0, 40, 10.65)
+    sec = unary_union([box(2, 10.35, 38, 10.65), box(2, 9.0, 8, 10.65), box(30, 9.0, 38, 10.65)])
+    region = seen.buffer(-G.LW / 2 + 0.01, join_style=2); free = region.difference(part.buffer(G.LW / 2 - G.WELD))
+    paths = G.clip(G.paths_for(sec, False, region, free), region)
+    laid = unary_union([LineString(p).buffer(G.LW / 2) for p in paths])
+    neck = box(8, 10, 30, 10.65)                                        # the room between the part and its outline
+    assert laid.geom_type == "Polygon", "one piece"
+    assert laid.intersection(neck).area > 0.6 * neck.area
+    assert max(p[:, 1].max() for p in paths) <= 10.65 - G.LW / 2 + 0.02
+
+
+def test_only_the_stretch_over_something_is_printed():
+    from shapely.geometry import box, LineString
+    line = np.array([[0.0, 0.0], [10.0, 0.0]])
+    assert G.held([line], box(-1, -1, 11, 1))[0] is line
+    kept = G.held([line], box(-1, -1, 4, 1))
+    assert len(kept) == 1 and LineString(kept[0]).length == pytest.approx(4)
+    assert G.held([line], box(20, 20, 21, 21)) == []

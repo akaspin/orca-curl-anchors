@@ -80,8 +80,10 @@ def _strokes(p, depth=0):
     return out
 
 
-def paths_for(sec, first, region=None):
-    """Toolpaths (list of Nx2 polylines) for one anchor section; region: where bead centres may go."""
+def paths_for(sec, first, region=None, free=None):
+    """Toolpaths (list of Nx2 polylines) for one anchor section; region: where bead centres may go;
+    free: the same less the part itself (a thin stretch takes its line there: next to the wall the anchor keeps a gap
+    and its section is narrower than the room it has)."""
     out = []
     for p in polys(sec):
         if p.area < 0.02:
@@ -89,9 +91,7 @@ def paths_for(sec, first, region=None):
         p = p.simplify(0.02)
         inner = p.buffer(-LW / 2, join_style=2)
         if inner.is_empty or inner.length < 1.0:         # too small for a loop: one stroke
-            q = p.intersection(region) if region is not None else p    # sliver on the outline edge:
-            q = [g for g in polys(q) if g.area > 1e-3]                 # strokes inside the allowed band,
-            st = [t for g in q for t in _strokes(g)]
+            st = _along(p, region if free is None else free)           # inside the allowed band,
             if sum(np.linalg.norm(b - a) for a, b in st) < 0.3:         # else along the sliver itself
                 st = _strokes(p)
             out += [np.array([a, b]) for a, b in st]
@@ -106,6 +106,38 @@ def paths_for(sec, first, region=None):
             if not first:
                 break
             ring = ring.buffer(-LW, join_style=2); k += 1
+        out += _tails(p, inner, region if free is None else free)
+    return out
+
+
+def _tails(p, inner, region=None):
+    """Strokes for the stretches of a section too narrow for its loop (a curtain under a steep wall thins out between
+    its thick places): left out, they tear the anchor apart and what is above them hangs in the air."""
+    out = []
+    for q in polys(p.difference(inner.buffer(LW / 2 + 0.02))):
+        if q.area >= 0.02 and q.length >= 2 * LW:
+            out += [np.array(t) for t in _along(q, region)]
+    return out
+
+
+def _along(q, region=None):
+    """Strokes along a thin piece q, their centres inside the region up to half a line beside it."""
+    near = q if region is None else q.buffer(LW / 2).intersection(region)
+    return [t for g in polys(near) if g.area > 1e-3 for t in _strokes(g)]
+
+
+def held(paths, base):
+    """The stretches of the paths that lie on `base` (what is printed below); hops shorter than a line are bridged."""
+    out = []
+    for P in paths:
+        L = LineString(P)
+        on = L.intersection(base)
+        if on.length >= L.length - LW:
+            out.append(P)
+            continue
+        for q in ([on] if isinstance(on, LineString) else getattr(on, "geoms", [])):
+            if isinstance(q, LineString) and q.length >= 0.3:
+                out.append(np.array(q.coords))
     return out
 
 
@@ -684,13 +716,14 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
                 wd = wd.difference(ps.buffer(-WELD, join_style=2))
             sec = unary_union([sec, wd])
         sec = sec.intersection(out_)     # nothing past the part seen from above (user, 2026-12-06)
-        paths = clip(paths_for(sec, first, out_in), out_in)
+        free = out_in if ps is None else out_in.difference(ps.buffer(LW / 2 - WELD, 4))
+        paths = clip(paths_for(sec, first, out_in, free), out_in)
         if not first:                    # what starts on nothing is not printed: a weld ahead of its anchor, a
             zl = max((q for q in g["P"] if q < z - 1e-6), default=None)      # ring inside a hollow one
             pl = g["P"].get(zl)
             base = [q for q in (under.get((n, lab)), translate(pl, sh[0], sh[1]) if pl is not None else None) if q is not None]
             base = unary_union(base).buffer(LW / 2) if base else Polygon()
-            paths = [P for P in paths if LineString(P).intersection(base).length >= 0.2 * LineString(P).length]
+            paths = held(paths, base)
         beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths]
         under[(n, lab)] = unary_union(beads_) if beads_ else None
         solid = unary_union([sec] + beads_)    # a thin sliver prints wider

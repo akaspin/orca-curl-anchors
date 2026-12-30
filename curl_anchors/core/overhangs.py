@@ -16,12 +16,15 @@ of the shrink model): a seam is where the slicer itself sees an overhang.
 """
 import numpy as np
 import shapely
+import tri_tree
 from shapely.geometry import Polygon, MultiPolygon, Point
 from shapely.ops import unary_union
 
 DEFAULT_DEG = 55.0     # threshold for anchor seams: keeps every accepted seam and line of
                        # tests/fixtures/curl (on roundings the seam ends 1.3-4.2 mm lower)
 SQUARE = dict(join_style=2, mitre_limit=2.0)        # jtSquare-like corners
+SHELF = 1.5            # mm: an overhang that sticks out less than this gets no anchors (user, 2026-12-30: ring grooves,
+                       # threads: "very short, very small shelves")
 TAIL_AREA = 6.0 * 6.0                               # length_thresh_well_supported^2
 
 
@@ -97,3 +100,55 @@ def points(mesh, threshold=DEFAULT_DEG, h=0.2, fw=0.42, step=0.3):
             pts.append(np.column_stack([q, np.full(len(q), zb)]))
     xyz = np.concatenate(pts) if pts else np.zeros((0, 3))
     return xyz, np.ones(len(xyz))
+
+
+def small_shelves(mesh, lines, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbed=0.05):
+    """For each line, whether what hangs along it (within `near`, as seam_lines finds it) is narrower than `width` in
+    plan: the lips of a groove, a thread, a marking. A line that starts at the bed is left alone: that edge comes off
+    the bed. Narrow or wide is asked where the line runs, and half of the line decides."""
+    import trimesh
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    small = np.zeros(len(lines), bool)
+    hang = [i for i, q in enumerate(lines) if np.asarray(q)[:, 2].min() > zbed]
+    o = trimesh.Trimesh(np.asarray(mesh.vertices), np.asarray(mesh.faces), process=False); o.merge_vertices()
+    tri = np.asarray(o.triangles)
+    d = np.nonzero((np.asarray(o.face_normals)[:, 2] <= -np.cos(np.radians(threshold))) & (tri[:, :, 2].max(1) > zbed))[0]
+    if not hang or not len(d):
+        return small
+    pos = -np.ones(len(tri), int); pos[d] = np.arange(len(d))
+    e = pos[np.asarray(o.face_adjacency)]; e = e[(e >= 0).all(1)]
+    n, lab = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(d), len(d))), directed=False)
+    tri = tri[d]; order = np.argsort(lab, kind="stable"); ends = np.searchsorted(lab[order], np.arange(n + 1))
+    wide = {}
+
+    def wide_part(k):
+        """Where the connected overhang k is at least `width` wide, in plan: shrunk by half of it and grown back."""
+        if k not in wide:
+            t = shapely.polygons(tri[order[ends[k]:ends[k + 1]], :, :2])
+            g = shapely.buffer(shapely.union_all(shapely.buffer(t[shapely.area(t) > 1e-6], 0.005)), -width / 2)
+            wide[k] = shapely.buffer(g, width / 2)
+        return wide[k]
+
+    P, of = [], []
+    for i in hang:
+        q = np.asarray(lines[i], float); L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+        t = np.linspace(0, L[-1], max(3, int(L[-1] / 0.4) + 1))
+        P.append(np.column_stack([np.interp(t, L, q[:, k]) for k in range(3)])); of.append(np.full(len(t), i))
+    P, of = np.concatenate(P), np.concatenate(of); total = np.bincount(of, minlength=len(lines))
+    by = np.zeros((2, len(lines)))                               # points near a wide overhang, near a narrow one
+    use = np.ones(n, bool); ask = np.arange(len(P)); seen = np.zeros((2, len(P)), bool)
+    while len(ask) and use[lab].any():                           # the nearest overhang, then the next one behind a narrow one
+        f = np.nonzero(use[lab])[0]
+        sub = trimesh.Trimesh(tri[f].reshape(-1, 3), np.arange(3 * len(f)).reshape(-1, 3), process=False)
+        dist, at, t = tri_tree.Tree(sub).nearest(P[ask])
+        ok = dist <= near; ask, k, at = ask[ok], lab[f[t[ok]]], shapely.points(at[ok, :2])
+        thin = np.ones(len(ask), bool)
+        for q in np.unique(k):                                   # a corner is wider than the sides: point by point
+            thin[k == q] = ~(shapely.distance(wide_part(q), at[k == q]) <= 0.35)         # nan: wide nowhere
+        seen[0, ask[~thin]] = True; seen[1, ask[thin]] = True
+        use[np.unique(k[thin])] = False; ask = ask[thin]
+    for j in (0, 1):
+        by[j] = np.bincount(of[seen[j]], minlength=len(lines))
+    small[hang] = (by[1] >= total / 2)[hang] & (by[0] < total / 2)[hang]
+    return small

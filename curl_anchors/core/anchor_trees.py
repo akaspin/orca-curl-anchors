@@ -25,11 +25,13 @@ P = dict(
     slow_angle=25.0,    # constant slow move (TreeSupportCommon.hpp:80): branches drift toward each other
     gap=0.35,           # support_object_xy_distance (PrintConfig.cpp:5666)
     free=0.6,           # descent from the tip where touching the part is allowed (the weld), mm
+    free_steps=(1.2, 2.0, 3.0, 4.5, 6.5),    # under a steep wall there is no room for a line before that
     plate_r=3.75,       # bed flare: r_plate = min(3.75, r + 1.2), mean flare angle <= 12 deg (TreeSupport3D.cpp:5221)
     plate_add=1.2,
     plate_angle=12.0,
     smooth_iter=100,    # organic smoothing: laplacian in XY, 0.5, <= 0.2 mm per iteration (TreeSupport3D.cpp:3946)
     draw_step=0.4,      # spacing of drawn drops along the line, mm
+    shelf=1.5,          # an overhang narrower than this gets no anchors, mm (overhangs.SHELF)
     min_h=1.0,          # no tip lower than this, mm
     bulb_max=5.0,       # bulb radius range, mm
     bulb_min=0.6,
@@ -271,10 +273,10 @@ def _shrunk(out, d):
 
 
 def fit_tip(mesh, out, tip, p=P):
-    """Best drop for a tip: no overhang past the outline first, then a smaller gap, only then
-    overhang (user, 2026-12-06: minimal or no overhang past the outline seen from above).
-    Same choice as calling fit_drop over overhang_steps x gap_steps, but the work shared by the
-    24 tries is done once: the candidate grid, the shrunk outlines (cached per outline), the
+    """Best drop for a tip (tries): no overhang past the outline first, then a smaller gap, then a longer
+    weld, only then overhang (user, 2026-12-06: minimal or no overhang past the outline seen from above; what
+    is past it is not printed, so an anchor fitted there comes out torn).
+    Same choice as calling fit_drop over tries(), but the work they share is done once: the candidate grid, the shrunk outlines (cached per outline), the
     containment test (vectorised) and the clearance of a (bulb centre, R) pair, which depends on
     neither overhang nor gap (one batched distance query per radius)."""
     import shapely, trimesh
@@ -287,12 +289,12 @@ def fit_tip(mesh, out, tip, p=P):
         return None
     dist = np.linalg.norm(cand - tip[:2], axis=1)
     ts = np.linspace(0, 1, 24)
-    margin = {}                                   # (R index, cand index) -> min(clear - rr) or None
+    margin = {}                                   # (free, R index, cand index) -> min(clear - rr) or None
     held = {}                                     # R - overhang -> which candidates keep the drop under the part
     axes = {}                                     # cand index -> (axis points, their signed distance)
 
-    def margins(ri, idx):
-        need = [k for k in idx if (ri, k) not in margin]
+    def margins(free, ri, idx):
+        need = [k for k in idx if (free, ri, k) not in margin]
         new = [k for k in need if k not in axes]
         if new:
             # the axis of a drop and its distance to the part do not depend on R: one query per
@@ -304,38 +306,42 @@ def fit_tip(mesh, out, tip, p=P):
         R = rs[ri]; rr = r0 + (R - r0) * ts
         for k in need:
             ax, sd = axes[k]
-            far = np.linalg.norm(ax - tip, axis=1) - rr > p["free"]          # past the weld zone
-            margin[(ri, k)] = float(np.min(-sd[far] - rr[far])) if far.any() else None
-        return [margin[(ri, k)] for k in idx]
+            far = np.linalg.norm(ax - tip, axis=1) - rr > free               # past the weld zone
+            margin[(free, ri, k)] = float(np.min(-sd[far] - rr[far])) if far.any() else None
+        return [margin[(free, ri, k)] for k in idx]
 
-    for ov in p["overhang_steps"]:
-        for gap in p["gap_steps"]:
-            for ri, R in enumerate(rs):
-                sh = _shrunk(out, R - ov)
-                if sh.is_empty:
-                    continue
-                key = round(float(R - ov), 4)
-                if key not in held:
-                    held[key] = shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
-                ok = held[key]
-                side = np.degrees(np.arctan2(dist + R - r0, zt))  # far side of the drop from vertical
-                idx = np.nonzero(ok & (side <= p["max_side"]))[0]
-                if not len(idx):
-                    continue
-                idx = idx[np.argsort(np.linalg.norm(cand[idx] - tip[:2], axis=1))][:60]   # same order as fit_drop
-                for k, mg in zip(idx, margins(ri, list(idx))):
-                    if mg is not None and mg >= gap:
-                        return cand[k], R, ov, gap
+    for ov, free, gap in tries(p):
+        for ri, R in enumerate(rs):
+            sh = _shrunk(out, R - ov)
+            if sh.is_empty:
+                continue
+            key = round(float(R - ov), 4)
+            if key not in held:
+                held[key] = shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
+            ok = held[key]
+            side = np.degrees(np.arctan2(dist + R - r0, zt))      # far side of the drop from vertical
+            idx = np.nonzero(ok & (side <= p["max_side"]))[0]
+            if not len(idx):
+                continue
+            idx = idx[np.argsort(np.linalg.norm(cand[idx] - tip[:2], axis=1))][:60]   # same order as fit_drop
+            for k, mg in zip(idx, margins(free, ri, list(idx))):
+                if mg is not None and mg >= gap:
+                    return cand[k], R, ov, gap
     return None
+
+
+def tries(p=P):
+    """(overhang, weld length, gap) in the order they are tried."""
+    under = [(0.0, f, g) for f in (p["free"], *p["free_steps"]) for g in p["gap_steps"]]
+    return under + [(ov, p["free"], g) for ov in p["overhang_steps"] if ov > 0 for g in p["gap_steps"]]
 
 
 def fit_tip_ref(mesh, out, tip, p=P):
     """Reference: the plain search (slow), kept to check fit_tip against."""
-    for ov in p["overhang_steps"]:
-        for gap in p["gap_steps"]:
-            f = fit_drop(mesh, out, tip, dict(p, overhang=ov, gap=gap))
-            if f is not None:
-                return f[0], f[1], ov, gap
+    for ov, free, gap in tries(p):
+        f = fit_drop(mesh, out, tip, dict(p, overhang=ov, gap=gap, free=free))
+        if f is not None:
+            return f[0], f[1], ov, gap
     return None
 
 
@@ -563,10 +569,12 @@ def open_below(mesh, lines, n=5, drop=0.25):
     return opened
 
 
-def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None, keep=None):
+def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None, keep=None, made=None, asked=None):
     """Everything for one part (bed at z=0): where the slicer's support detection sees overhangs
     (overhangs.py; model=True: the shrink model's lift instead, minutes) -> seams and intermediate
-    lines -> the raw anchor shape. progress(share, text) is told how far it got. keep(line): only these lines.
+    lines -> the raw anchor shape. progress(share, text) is told how far it got. keep(line): only these lines, the others are not built.
+    asked(line): the user asked for this one, a line at a small shelf (overhangs.small_shelves) is built for it only.
+    made: a dict kept by the caller for one part and one p: what was found and built in it is not done again.
     Returns (body or None, [line Nx3], info dict); info["bodies"]: each line's own anchor or None."""
     note = progress or (lambda *_: None)
     note(0.0, "finding the edges that curl up")
@@ -576,46 +584,62 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     from seam_lines import seams as find_seams, anchors as find_lines
     t0 = time.time(); tri_tree.of(mesh)                 # from here on the mesh casts its rays through the box tree
     a = a or grid_step(mesh)
+    made = {} if made is None else made
+    import overhangs
     if model:
         from curl_sim3d import simulate
         r = simulate(mesh, a=a)
-    else:
-        import overhangs
+    elif "found" not in made:
         xyz, lift = overhangs.points(mesh)
         r = dict(xyz=xyz, lift=lift, nvox=0)
-    s = find_seams(mesh, r["xyz"], r["lift"], a=a)
-    an = find_lines(s, p["spacing"], mesh, r["xyz"], r["lift"], a=a)
-    lines = [np.asarray(q["pts"], float) for q in s] + [np.asarray(q["pts"], float) for q in an]
-    ke = [np.asarray(q["pts"], float) for q in find_keels(mesh, lines, min_h=p["min_h"])]
-    ke += [np.asarray(q["pts"], float) for q in find_rims(mesh, lines + ke, min_h=p["min_h"])]
-    lines += ke                                                 # smooth undersides: no edge to run a seam along
+    if "found" not in made:
+        s = find_seams(mesh, r["xyz"], r["lift"], a=a)
+        an = find_lines(s, p["spacing"], mesh, r["xyz"], r["lift"], a=a)
+        lines = [np.asarray(q["pts"], float) for q in s] + [np.asarray(q["pts"], float) for q in an]
+        ke = [np.asarray(q["pts"], float) for q in find_keels(mesh, lines, min_h=p["min_h"])]
+        ke += [np.asarray(q["pts"], float) for q in find_rims(mesh, lines + ke, min_h=p["min_h"])]
+        lines += ke                                             # smooth undersides: no edge to run a seam along
+        lines = [q for q in lines if len(q)]
+        made["found"] = (lines, overhangs.small_shelves(mesh, lines, p["shelf"], near=1.2 * a), s, an, ke, r["nvox"])
+    lines, small, s, an, ke, nvox = made["found"]
+    every = len(lines); lines = [q for q, x in zip(lines, small) if not x or (asked is not None and asked(q))]
+    small = every - len(lines)
     low = [q for q in lines if q[:, 2].max() <= p["min_h"]]     # 1 mm and lower: no anchor (user, 2026-12-06)
     lines = [q for q in lines if q[:, 2].max() > p["min_h"]]
+    found = len(lines)
     if keep is not None:
         lines = [q for q in lines if keep(q)]
+    held = found - len(lines)
     opened = open_below(mesh, lines)
     over = [q for q, o in zip(lines, opened) if not o]          # the part itself is below
     lines = [q for q, o in zip(lines, opened) if o]
     if len(lines) > MAX_LINES:              # a lattice or a texture: every cell is an overhang
         log(f"anchors: {len(lines)} overhang edges with a way to the bed (over {MAX_LINES}): "
             f"a lattice or a texture, no anchors built")
-        return None, [], dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), keels=len(ke), model_s=round(time.time() - t0, 1),
-                              anchors_s=0.0, bodies=[], low=len(low), closed=len(over), stood=0,
+        return None, [], dict(grid=a, voxels=nvox, seams=len(s), lines=len(an), keels=len(ke), model_s=round(time.time() - t0, 1),
+                              anchors_s=0.0, bodies=[], low=len(low), closed=len(over), stood=0, small=small,
                               too_many=len(lines))
     out = outline(mesh)
     t1 = time.time()
     note(0.4, f"{len(s) + len(ke)} edges, {len(lines)} anchors: building them")
-    lost = []                                    # stretches of a line with the part below, not the bed
-    miss = lost if p["on_part"] else None
+
+    def one(q):
+        k = q.tobytes()
+        if k not in made:
+            m = []
+            made[k] = (anchor(mesh, q, p, cut=False, out=out, missing=m if p["on_part"] else None)[0], m)
+        return made[k]
     if threads and len(lines) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(threads) as ex:
-            bodies = list(ex.map(lambda q: anchor(mesh, q, p, cut=False, out=out, missing=miss)[0], lines))
+            done = list(ex.map(one, lines))
     else:
-        bodies = []
+        done = []
         for k, q in enumerate(lines):
             note(0.4 + 0.55 * k / len(lines), f"building anchor {k + 1} of {len(lines)}")
-            bodies.append(anchor(mesh, q, p, cut=False, out=out, missing=miss)[0])
+            done.append(one(q))
+    bodies = [b for b, _ in done]
+    lost = [q for _, m in done for q in m]       # stretches of a line with the part below, not the bed
     stood = 0
     if p["on_part"]:
         if len(over) <= MAX_LINES:
@@ -624,14 +648,17 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
                 if not boxed(mesh, q, p):
                     lost.append(q)
         for q in lost:
-            for b, ln in stand(mesh, q, p, out):
+            k = b"stand" + q.tobytes()
+            if k not in made:
+                made[k] = stand(mesh, q, p, out)
+            for b, ln in made[k]:
                 lines.append(ln); bodies.append(b); stood += 1
     each = bodies                                # one per line, None where no anchor fitted
     bodies = [b for b in bodies if b is not None]
     body = (trimesh.boolean.union(bodies, engine="manifold") if len(bodies) > 1 else bodies[0]) if bodies else None
-    info = dict(grid=a, voxels=r["nvox"], seams=len(s), lines=len(an), keels=len(ke), model_s=round(t1 - t0, 1),
-                anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=len(over), stood=stood)
-    log(f"anchors: grid {a} mm, {r['nvox']} voxels, seams {len(s)}, intermediate {len(an)}, lowest lines {len(ke)}, "
+    info = dict(grid=a, voxels=nvox, seams=len(s), lines=len(an), keels=len(ke), model_s=round(t1 - t0, 1),
+                anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=len(over), stood=stood, held=held, small=small)
+    log(f"anchors: grid {a} mm, {nvox} voxels, seams {len(s)}, intermediate {len(an)}, lowest lines {len(ke)}, "
         f"model {info['model_s']} s, bodies {info['anchors_s']} s")
     return body, lines, info
 
