@@ -1127,6 +1127,13 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             return lines, dict(stats, objects=0, instances=0)
     if bw and feet:                      # the slicer's brim knows nothing of the anchors
         busy = unary_union([busy] + [f[-1] for f in feet])
+    forbid = {}                          # the brim keeps out of the support blockers too, of every object on the plate
+    for n, lab, sh in room if bw and feet else ():
+        if items[n].get("no") is not None:
+            if n not in forbid:
+                forbid[n] = items[n]["no"].slices([(0.0, z1)])[0]
+            if forbid[n] is not None:
+                busy = unary_union([busy, translate(forbid[n], *sh[:2])] if busy is not None else [translate(forbid[n], *sh[:2])])
     for i, z, n, lab, st, paths, sec, ps, _ in feet:
         bp = brim_paths(sec, busy, ps, bw, bgap) if bw else []
         if bp:

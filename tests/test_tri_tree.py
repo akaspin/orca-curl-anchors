@@ -27,3 +27,15 @@ def test_distances_and_rays(name):
 
 def test_no_points():
     assert len(tri_tree.signed_distance(PARTS["box"](), np.zeros((0, 3)))) == 0
+
+
+def test_the_side_of_an_edge_or_a_corner_is_the_rays_answer():
+    """Told by the normal there; what it does not tell is asked of the rays."""
+    rng = np.random.default_rng(4); told = 0
+    for m in (trimesh.creation.torus(10, 3), trimesh.boolean.difference([trimesh.creation.box((10, 10, 10)), trimesh.creation.cylinder(3, 20)], engine="manifold")):
+        P = np.vstack([rng.uniform(m.bounds[0] - 2, m.bounds[1] + 2, (1500, 3)), m.vertices[rng.integers(len(m.vertices), size=1500)] + rng.normal(0, .5, (1500, 3))])
+        t = tri_tree.of(m); d, c, i = t.nearest(P); k = d > 1e-5; s = t.side(P[k], c[k], i[k]); f = s != 0; told += f.sum()
+        assert (s[f] == np.where(m.ray.contains_points(P[k][f]), 1, -1)).all()
+    assert told > 500
+    open_ = trimesh.creation.box((4, 4, 4)); open_.update_faces(np.arange(12) > 1); t = tri_tree.of(open_); q = np.array([[3.0, 3.0, 3.0]])
+    assert (t.side(q, *t.nearest(q)[1:]) == 0).all()                                      # not closed: no answer

@@ -136,12 +136,25 @@ class Zone:
         q = np.asarray(line, float)
         if len(q) > 1 and np.linalg.norm(np.diff(q, axis=0), axis=1).sum() > 1e-6:
             q = np.asarray(_resample(q, 0.3), float)
-        hit = np.zeros(len(q), bool)
+        return bool(self.hits(q).mean() >= SHARE)
+
+    def solid(self):
+        """The closed bodies as one manifold; None if there are none."""
+        import manifold3d as m3
+        from anchor_trees import _solid
+        if not self.bodies:
+            return None
+        return m3.Manifold.batch_boolean([_solid(b) for b in self.bodies], m3.OpType.Add)
+
+    def hits(self, q):
+        """Which of the points (Nx3) are in the zone."""
+        import tri_tree
+        q = np.asarray(q, float); hit = np.zeros(len(q), bool)
         for b in self.bodies:
             lo, hi = b.bounds
             m = ((q >= lo - 1e-6) & (q <= hi + 1e-6)).all(1) & ~hit
             if m.any():
-                hit[np.flatnonzero(m)[b.contains(q[m])]] = True
+                tri_tree.of(b); hit[np.flatnonzero(m)[b.ray.contains_points(q[m])]] = True
         if self.facets is not None and not hit.all():
             import trimesh
             lo, hi = self.facets.min(1) - NEAR, self.facets.max(1) + NEAR
@@ -150,4 +163,4 @@ class Zone:
                 if len(c):
                     p = trimesh.triangles.closest_point(c, np.tile(q[i], (len(c), 1)))
                     hit[i] = np.linalg.norm(p - q[i], axis=1).min() <= NEAR
-        return bool(hit.mean() >= SHARE)
+        return hit

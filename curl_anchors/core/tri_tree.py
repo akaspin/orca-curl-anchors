@@ -14,6 +14,7 @@ class Tree:
     def __init__(self, mesh):
         T = np.asarray(mesh.triangles, float); self.T = T; self.mesh = mesh; n = len(T)
         self.normals = np.asarray(mesh.face_normals)
+        self._pseudo = None
         self.kd = cKDTree(mesh.vertices[mesh.referenced_vertices])
         lo, hi = T.min(1), T.max(1); mid = (lo + hi) / 2
         order = np.arange(n); levels = max(0, int(np.ceil(np.log2(max(1, n / LEAF)))))
@@ -62,6 +63,29 @@ class Tree:
         best = np.full(m, np.inf); np.minimum.at(best, i, e); near = e < best[i] + tol; i, t, c, w, e = i[near], t[near], c[near], w[near], e[near]
         dot = np.einsum("ij,ij->i", self.normals[t], w); o = np.lexsort((-dot, i)); first = o[np.searchsorted(i[o], np.arange(m))]
         return np.sqrt(best), c[first], t[first]
+
+    def side(self, P, C, tid):
+        """1 inside, -1 outside, 0 not told, for points P whose nearest point C of a closed mesh lies on an edge or a corner
+        of the triangle tid: the side of the angle-weighted normal there (Baerentzen, Aanaes 2005)."""
+        if self._pseudo is None:
+            m = self.mesh; self._pseudo = ()
+            if m.is_watertight and m.is_winding_consistent:
+                F = np.asarray(m.faces); n = len(F); a = np.nan_to_num(np.asarray(m.face_angles))
+                V = np.zeros((len(m.vertices), 3)); np.add.at(V, F.ravel(), (self.normals[:, None] * a[..., None]).reshape(-1, 3))
+                E = np.sort(F[:, [[1, 2], [2, 0], [0, 1]]].reshape(-1, 2), 1); _, inv = np.unique(E, axis=0, return_inverse=True); inv = inv.ravel()
+                S = np.zeros((inv.max() + 1, 3)); np.add.at(S, inv, np.repeat(self.normals, 3, 0))
+                self._pseudo = (F, V, S, inv.reshape(n, 3))                    # edge k is across from corner k
+        out = np.zeros(len(P))
+        if not self._pseudo:
+            return out
+        F, V, S, E = self._pseudo; T = self.T[tid]; w = P - C; r = np.linalg.norm(w, axis=1)
+        eps = 1e-6; at = np.linalg.norm(T - C[:, None], axis=2); corner = at.argmin(1); oncorner = at.min(1) < eps
+        A, B = T[:, [1, 2, 0]], T[:, [2, 0, 1]]; u = B - A; L = np.maximum(np.linalg.norm(u, axis=2), 1e-12)
+        off = np.linalg.norm(np.cross(C[:, None] - A, u), axis=2) / L; edge = off.argmin(1); onedge = off.min(1) < eps
+        N = np.where(oncorner[:, None], V[F[tid, corner]], S[E[tid, edge]])
+        cos = np.einsum("ij,ij->i", w, N) / np.maximum(r * np.linalg.norm(N, axis=1), 1e-12)
+        sure = (oncorner | onedge) & (np.abs(cos) > 0.02) & (r > 1e-5); out[sure] = -np.sign(cos[sure])
+        return out
 
     def candidates(self, O, D):
         """(triangle, ray) pairs whose boxes the rays go through."""
@@ -124,5 +148,8 @@ def signed_distance(mesh, points):
     b = tt.points_to_barycentric(t.T[tid[k]], P[k] - n * off[:, None]); on = ~((b < -tol) | (b > 1 + tol)).any(1) & (np.abs(off) > tol)
     d[k[on]] *= -np.sign(off[on]); rest = k[~on]                    # over the triangle itself: the side of its plane
     if len(rest):
-        d[rest] *= np.where(mesh.ray.contains_points(P[rest]), 1.0, -1.0)
+        side = t.side(P[rest], c[rest], tid[rest]); ask = side == 0
+        if ask.any():
+            side[ask] = np.where(mesh.ray.contains_points(P[rest[ask]]), 1.0, -1.0)
+        d[rest] *= side
     return d

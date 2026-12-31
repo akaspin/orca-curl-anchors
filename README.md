@@ -84,12 +84,16 @@ anchors, PLA, PETG, PCTG, PHA and TPU do not. Any other plastic goes by the soft
 
 For one part or one place use OrcaSlicer's own support tools; they work with supports switched off too:
 
-- **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: no anchors there; they are not calculated either, so blockers
-  also save time on a part with many edges.
+- **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: nothing of an anchor there, neither its
+  weld nor its body nor its brim. An edge that runs into a blocker keeps the anchor on its longest free stretch, if that is 5 mm or more.
+  What hangs inside a blocker asks for no anchor beside it either.
 - **Support enforcer** or **enforcer painting**: anchors there on any filament, PLA too, wherever the plugin finds an
   edge that curls, on small shelves as well. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
 
-An anchor belongs to the place when at least half of its edge line does.
+An edge is asked for when at least half of it lies in the enforcer.
+
+On a face steeper than 55° there are no ties across it. The edge between two such faces that both widen upwards still curls: it
+gets an anchor when it starts within 3 mm of the bed, is 5 mm long or more and rises at 70° or less.
 
 ## How firmly an anchor holds
 

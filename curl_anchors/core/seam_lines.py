@@ -43,6 +43,28 @@ def hangs(n1, n2, d):
     return abs(d[2]) < 0.5 * np.linalg.norm(d) and a * b < -1e-4 and n1[2] * abs(b) + n2[2] * abs(a) < -1e-3
 
 
+CORNER = dict(steep=70.0, base=3.0, out=1.5, length=5.0)
+
+
+def _corners(P, geo, lifts, z=CORNER):
+    """Segments of an edge that rises from the base (its low end within `base` mm of the bed) no steeper than `steep`
+    degrees, gets `out` mm out in plan and is `length` mm long. The shrink model (2026-12-31, bodies that widen upwards): such an edge lifts
+    0.17 mm at 45 degrees and 0.11 at 70, over the 0.085 that asks for an anchor, though no layer hangs there for the
+    slicer; the middle of the faces beside it lifts 0.05-0.07 and needs none.
+    Where the overhang (`lifts`, by segment) already marks half of the edge, it stays as marked."""
+    n = len(geo); ok = [False] * n; i = 0
+    while i < n:
+        j = i
+        while j < n and geo[j]:
+            j += 1
+        if j > i:
+            lo, hi = sorted((P[i], P[j]), key=lambda q: q[2]); d = np.linalg.norm((hi - lo)[:2])
+            if lo[2] <= z["base"] and d >= z["out"] and np.linalg.norm(hi - lo) >= z["length"] and 2 * sum(map(bool, lifts[i:j])) < j - i and np.degrees(np.arctan2(hi[2] - lo[2], d)) <= z["steep"]:
+                ok[i:j] = [True] * (j - i)
+        i = j + 1
+    return ok
+
+
 def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0, steep_nz=-0.866, min_h=1.0):
     """lift=None: geometry only (every edge the rule accepts, no shrink-model check)."""
     tree = cKDTree(xyz) if lift is not None else None
@@ -70,6 +92,9 @@ def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0,
             idx = tree.query_ball_point(seg, 1.2 * a)
             lv = [lift[j].max() for j in idx if j]
             ok.append(bool(lv) and max(lv) >= T)
+        if tree is not None:
+            d = np.diff(P, axis=0); rise = np.degrees(np.arctan2(np.abs(d[:, 2]), np.linalg.norm(d[:, :2], axis=1)))
+            ok = [bool(x or y) for x, y in zip(ok, _corners(P, [bool(g and u >= flat_deg) for g, u in zip(geo, rise)], ok))]
         _reach_bed(P, ok, geo, zbed)
         i = 0
         while i < len(ok):
@@ -307,8 +332,11 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
     if not geo_only:
         tree = cKDTree(xyz)
         fsel = np.nonzero(flab >= 0)[0]
-        near = tree.query_ball_point(m.triangles_center[fsel], 1.2 * a)
-        flift = np.zeros(len(m.faces)); flift[fsel] = [lift[q].max() if q else 0.0 for q in near]
+        flift = np.zeros(len(m.faces)); lift = np.asarray(lift, float)
+        if len(lift) and (lift == lift[0]).all():                       # hangs or not: the nearest point tells it
+            flift[fsel] = np.where(tree.query(m.triangles_center[fsel], distance_upper_bound=1.2 * a * (1 + 1e-12))[0] <= 1.2 * a, lift[0], 0.0)
+        else:
+            flift[fsel] = [lift[q].max() if q else 0.0 for q in tree.query_ball_point(m.triangles_center[fsel], 1.2 * a)]
     out = []; metas = []
     # plain arrays: trimesh hashes the whole mesh each time one of these is asked for
     V, MN, FE, OC = (np.asarray(q) for q in (o.vertices, m.face_normals, o.face_adjacency_edges, o.triangles_center))
@@ -342,7 +370,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                 continue
         # free lift: along the spine, the max lift of the surface in a thin slab across it at each
         # position (the lift profile along the length); f0 = its median (not the corner peak)
-        own = np.zeros(0, int) if geo_only else np.unique(np.concatenate([np.asarray(x, int) for x in tree.query_ball_point(sub.triangles_center, 1.2 * a) if x] or [np.zeros(0, int)]))
+        own = np.zeros(0, int) if geo_only else np.flatnonzero(cKDTree(sub.triangles_center).query(xyz, distance_upper_bound=(1.2 * a) * (1 + 1e-12))[0] <= 1.2 * a)
         prof = []
         for q in ([] if geo_only else spines):
             for i in range(len(q) - 1):

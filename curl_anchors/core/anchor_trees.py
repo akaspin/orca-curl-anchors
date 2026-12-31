@@ -33,6 +33,7 @@ P = dict(
     draw_step=0.4,      # spacing of drawn drops along the line, mm
     shelf=1.5,          # an overhang narrower than this gets no anchors, mm (overhangs.SHELF)
     min_h=1.0,          # no tip lower than this, mm
+    free_line=5.0,      # the shortest stretch of a line left beside a forbidden zone that gets an anchor, mm
     bulb_max=5.0,       # bulb radius range, mm
     bulb_min=0.6,
     row=8.5,            # lines side by side nearer than this are ties in a row: each gets a body of its own, clear of the next (beside)
@@ -285,10 +286,10 @@ def fit_tip(mesh, out, tip, p=P):
     """Best drop for a tip (tries): no overhang past the outline first, then a smaller gap, then a longer
     weld, only then overhang (user, 2026-12-06: minimal or no overhang past the outline seen from above; what
     is past it is not printed, so an anchor fitted there comes out torn).
-    Same choice as calling fit_drop over tries(), but the work they share is done once: the candidate grid, the shrunk outlines (cached per outline), the
-    containment test (vectorised) and the clearance of a (bulb centre, R) pair, which depends on
-    neither overhang nor gap (one batched distance query per radius)."""
-    import shapely, trimesh
+    Same choice as calling fit_drop over tries(), but the work they share is done once: the candidate grid, the shrunk
+    outlines (cached per outline), the containment test, and the distances from the axis of a drop to the part, which do
+    not depend on its radius. A candidate that no radius and no weld length can save is told by every fourth of them."""
+    import shapely
     zt = tip[2]; r0 = p["tip_r"]
     lean_max = zt * np.tan(np.radians(p["max_side"]))
     rs = np.arange(min(p["bulb_max"], lean_max), p["bulb_min"] - 1e-9, -0.1)
@@ -297,45 +298,64 @@ def fit_tip(mesh, out, tip, p=P):
     if not len(cand) or not len(rs):
         return None
     dist = np.linalg.norm(cand - tip[:2], axis=1)
-    ts = np.linspace(0, 1, 24)
-    margin = {}                                   # (free, R index, cand index) -> min(clear - rr) or None
-    held = {}                                     # R - overhang -> which candidates keep the drop under the part
-    axes = {}                                     # cand index -> (axis points, their signed distance)
+    side = np.degrees(np.arctan2(dist + rs[:, None] - r0, zt)) <= p["max_side"]     # far side of the drop from vertical
+    ts = np.linspace(0, 1, 24); rough = np.arange(24) % 4 == 3
+    rr = r0 + (rs[:, None] - r0) * ts                          # radius along the axis, by R
+    long = np.hypot(dist, zt)                                  # of the axis
+    todo = tries(p); frees = sorted({f for _, f, _ in todo}); least = min(gp for _, _, gp in todo)
+    sd = np.zeros((len(cand), 24)); known = np.zeros(len(cand), bool)      # > 0 inside the part
+    table = {f: np.full((len(rs), len(cand)), -np.inf) for f in frees}     # smallest clearance past the weld, by R and candidate
+    held, orders, best = {}, {}, {}
 
-    def margins(free, ri, idx):
-        need = [k for k in idx if (free, ri, k) not in margin]
-        new = [k for k in need if k not in axes]
-        if new:
-            # the axis of a drop and its distance to the part do not depend on R: one query per
-            # candidate for every radius (was one per radius, ~20x the queries on a tall part)
-            ax = [tip[None, :] * (1 - ts[:, None]) + np.r_[cand[k], 0.0][None, :] * ts[:, None] for k in new]
-            sd = tri_tree.signed_distance(mesh, np.vstack(ax))      # > 0 inside the part
-            for j, k in enumerate(new):
-                axes[k] = (ax[j], sd[j * len(ts):(j + 1) * len(ts)])
-        R = rs[ri]; rr = r0 + (R - r0) * ts
-        for k in need:
-            ax, sd = axes[k]
-            far = np.linalg.norm(ax - tip, axis=1) - rr > free               # past the weld zone
-            margin[(free, ri, k)] = float(np.min(-sd[far] - rr[far])) if far.any() else None
-        return [margin[(free, ri, k)] for k in idx]
+    def margins(free, idx, at):
+        """(R, candidate): clearance of the drop where it is farther than `free` from the tip."""
+        far = long[idx, None] * ts[at] - rr[:, None, at] > free
+        m = np.where(far, -sd[np.ix_(idx, np.flatnonzero(at))] - rr[:, None, at], np.inf).min(2)
+        return np.where(np.isinf(m), -np.inf if at.all() else np.inf, m)
 
-    for ov, free, gap in tries(p):
-        for ri, R in enumerate(rs):
-            sh = _shrunk(out, R - ov)
-            if sh.is_empty:
-                continue
-            key = round(float(R - ov), 4)
-            if key not in held:
-                held[key] = shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
-            ok = held[key]
-            side = np.degrees(np.arctan2(dist + R - r0, zt))      # far side of the drop from vertical
-            idx = np.nonzero(ok & (side <= p["max_side"]))[0]
+    def ask(idx):
+        idx = np.asarray(idx, np.int64); idx = idx[~known[idx]]
+        if not len(idx):
+            return
+        known[idx] = True
+        for at in (rough, ~rough):
             if not len(idx):
-                continue
-            idx = idx[np.argsort(np.linalg.norm(cand[idx] - tip[:2], axis=1))][:60]   # same order as fit_drop
-            for k, mg in zip(idx, margins(free, ri, list(idx))):
-                if mg is not None and mg >= gap:
-                    return cand[k], R, ov, gap
+                return
+            t = ts[at][None, :, None]
+            q = tip * (1 - t) + np.column_stack([cand[idx], np.zeros(len(idx))])[:, None] * t
+            sd[np.ix_(idx, np.flatnonzero(at))] = tri_tree.signed_distance(mesh, q.reshape(-1, 3)).reshape(len(idx), -1)
+            if at is rough and len(idx) > 6:
+                idx = idx[np.any([margins(f, idx, at).max(0) >= least for f in frees], axis=0)]
+        for f in frees:
+            table[f][:, idx] = margins(f, idx, np.ones(24, bool))
+
+    def order(ov, ri):
+        """Candidates of this radius, the nearest first (same order as fit_drop)."""
+        if (ov, ri) not in orders:
+            R = rs[ri]; key = round(float(R - ov), 4)
+            if key not in held:
+                sh = _shrunk(out, R - ov)
+                held[key] = np.zeros(len(cand), bool) if sh.is_empty else shapely.contains_xy(sh, cand[:, 0], cand[:, 1])
+            idx = np.nonzero(held[key] & side[ri])[0]
+            orders[ov, ri] = idx[np.argsort(dist[idx])][:60]
+        return orders[ov, ri]
+
+    ov, free, gap = todo[0]                       # the nearest places are mostly good: the rest is not asked then
+    ri = next((ri for ri in range(len(rs)) if len(order(ov, ri))), None)
+    if ri is not None:
+        idx = order(ov, ri)[:6]; ask(idx); ok = table[free][ri, idx] >= gap
+        if ok.any():
+            return cand[idx[ok.argmax()]], rs[ri], ov, gap
+    for ov, free, gap in todo:
+        if (ov, free) not in best:
+            every = [order(ov, ri) for ri in range(len(rs))]
+            more = every if ov <= 0 else [order(o, ri) for o in {o for o, _, _ in todo if o >= ov} for ri in range(len(rs))]
+            ask(np.unique(np.concatenate(more)))           # past the outline few places are new at every step: all steps at once
+            best[ov, free] = np.array([table[free][ri, idx].max() if len(idx) else -np.inf for ri, idx in enumerate(every)])
+        ok = best[ov, free] >= gap
+        if ok.any():
+            ri = int(ok.argmax()); idx = order(ov, ri)
+            return cand[idx[(table[free][ri, idx] >= gap).argmax()]], rs[ri], ov, gap
     return None
 
 
@@ -653,6 +673,14 @@ def open_below(mesh, lines, n=5, drop=0.25):
 BRACE = dict(e=2000.0, over=15.0, slope=0.15, half=0.42, step=0.5, times=4)       # MPa; mm of free height; fin: half width per mm down, half thickness
 
 
+def _solid_of(mesh):
+    """_solid of the part, built once (do not move the mesh after that); None if it is no closed body."""
+    import manifold3d as m3
+    if "_solid" not in mesh.__dict__:
+        s = _solid(mesh); mesh.__dict__["_solid"] = s if s.status() == m3.Error.NoError and not s.is_empty() else None
+    return mesh.__dict__["_solid"]
+
+
 def _solid(mesh):
     import manifold3d as m3
     return m3.Manifold(m3.Mesh(vert_properties=np.asarray(mesh.vertices, np.float32), tri_verts=np.asarray(mesh.faces, np.uint32)))
@@ -783,23 +811,74 @@ def _limp(built, limp, body, p):
 def _past(body, mesh, out):
     """Is next to nothing of the anchor left beside the part and inside its outline? A single thin line leaning along the
     wall would be printed, which holds nothing."""
-    from gcode_anchors import LW, polys, sections
-    top = body.bounds[1][2]
+    from gcode_anchors import LW, _whole, polys, sections
+    top = body.bounds[1][2]; inside = _shrunk(out, -0.05); part = _solid_of(mesh)
     for z in (max(0.03 * top, 0.1), 0.3 * top):
-        sec, own = sections(body, [z])[0], sections(mesh, [z])[0]
+        sec = sections(body, [z])[0]
         if sec is None:
             continue
-        left = sec.intersection(out.buffer(0.05)) if own is None else sec.intersection(out.buffer(0.05)).difference(own)
+        own = sections(mesh, [z])[0] if part is None else _whole(part.slice(float(z)).to_polygons()) if not part.slice(float(z)).is_empty() else None
+        left = sec.intersection(inside) if own is None else sec.intersection(inside).difference(own)
         if left.area > 0.25 * sec.area or any(not g.buffer(-LW / 2).is_empty for g in polys(left)):
             return False
     return True
 
 
-def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None, keep=None, made=None, asked=None):
+HANG = 3.0         # mm of an intermediate line that has to hang itself, or half of it
+
+
+def _hanging(lines, xyz, near=1.0):
+    """The intermediate lines that run where the surface itself hangs. The faces of a surface are taken together, and one
+    hanging edge or face of it would have lines put on the steep ones too (dodecahedron heads, 2026-12-31: lines up
+    faces of 65-80 degrees)."""
+    import overhangs
+    from scipy.spatial import cKDTree
+    tree = cKDTree(xyz); out = []
+    for q in lines:
+        c = np.asarray(_resample(np.asarray(q["pts"], float), 0.3), float); hit = tree.query(c)[0] <= near
+        if len(c) > 1:                                  # and is no steeper there than what hangs: it runs up the face
+            d = np.gradient(c, axis=0); hit &= np.degrees(np.arctan2(np.abs(d[:, 2]), np.hypot(d[:, 0], d[:, 1]))) <= overhangs.DEFAULT_DEG + 0.5
+        if hit.sum() * 0.3 >= min(HANG, 0.5 * 0.3 * len(c)):
+            out.append(q)
+    return out
+
+
+def _clear(q, no, enters, build, least):
+    """The longest stretch of the line q, `least` mm or more, that keeps itself and its anchor out of the forbidden zone
+    `no` (enters(anchor): what of it is in the closed bodies of the zone, outside of the part), or None. One anchor to a
+    line: stubs on both sides of a ring hold nothing."""
+    size = lambda c: float(np.linalg.norm(np.diff(c, axis=0), axis=1).sum())
+    todo = [(np.inf, 0, 0, np.asarray(q, float))]; n = 0
+    while todo:
+        k = max(range(len(todo)), key=lambda k: (todo[k][0], -todo[k][1])); _, _, depth, q = todo.pop(k)
+        c = np.asarray(_resample(q, 0.3), float); c = np.vstack([q[:1], c, q[-1:]]) if len(c) > 1 else q
+        bad = no.hits(c)
+        if not bad.any():
+            b, axis, _ = build(q); x = enters(b)
+            if x is None:
+                return q
+            if depth >= 6:
+                continue
+            v = np.asarray(x.to_mesh().vert_properties)[:, :3]
+            A = np.array([t[:3] for t, _ in axis]); d = np.array([f[:3] for _, f in axis]) - A      # the anchor is the hull of these
+            u = np.clip(((v[:, None] - A) * d).sum(2) / np.maximum((d * d).sum(1), 1e-9), 0, 1)
+            near = np.unique(np.linalg.norm(A + u[..., None] * d - v[:, None], axis=2).argmin(1))
+            bad = np.linalg.norm(c[:, None] - A[near], axis=2).min(1) <= 0.6
+            if not bad.any():
+                continue
+        for free in np.split(np.arange(len(c)), np.flatnonzero(np.diff(bad)) + 1):
+            if not bad[free[0]] and len(free) > 1 and size(c[free]) >= least:
+                n += 1; todo.append((size(c[free]), n, depth + 1, c[free]))
+    return None
+
+
+def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progress=None, keep=None, made=None, asked=None, no=None):
     """Everything for one part (bed at z=0): where the slicer's support detection sees overhangs
     (overhangs.py; model=True: the shrink model's lift instead, minutes) -> seams and intermediate
     lines -> the raw anchor shape. progress(share, text) is told how far it got. keep(line): only these lines, the others are not built.
     asked(line): the user asked for this one, a line at a small shelf (overhangs.small_shelves) is built for it only.
+    no: the forbidden places (zones.Zone): nothing in them asks for an anchor, and no anchor goes into them (user, 2026-12-31:
+    "by definition there can be no anchors"); a line that runs into one keeps its free stretches.
     made: a dict kept by the caller for one part and one p: what was found and built in it is not done again.
     Returns (body or None, [line Nx3], info dict); info["bodies"]: each line's own anchor or None; info["mid"]: the bytes of
     the lines on the even stretches between edges and corners, sharp or rounded; info["feet"]: where those on the part stand (stand())."""
@@ -813,25 +892,34 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     a = a or grid_step(mesh)
     made = {} if made is None else made
     import overhangs
+    no = no if no else None; found_key = f"found{no.key() if no else ''}"
     if model:
         from curl_sim3d import simulate
         r = simulate(mesh, a=a)
-    elif "found" not in made:
+    elif found_key not in made:
         xyz, lift = overhangs.points(mesh)
         r = dict(xyz=xyz, lift=lift, nvox=0)
-    if "found" not in made:
+    if found_key not in made:
+        ledges = 0
+        if not model and len(r["xyz"]):
+            stay = np.ones(len(r["xyz"]), bool)
+            if no:
+                stay &= ~no.hits(r["xyz"])
+            if asked is None:                               # the lip of a groove does not make the whole face hang
+                wide, thin = overhangs.shelves(mesh, r["xyz"], p["shelf"], near=0.6, bed=True); ledges = int((thin & ~wide & stay).any()); stay &= wide | ~thin
+            r = dict(xyz=r["xyz"][stay], lift=r["lift"][stay], nvox=0)
         s = find_seams(mesh, r["xyz"], r["lift"], a=a)
-        an = find_lines(s, p["spacing"], mesh, r["xyz"], r["lift"], a=a)
+        an = _hanging(find_lines(s, p["spacing"], mesh, r["xyz"], r["lift"], a=a), r["xyz"]) if len(r["xyz"]) else []
         lines = [np.asarray(q["pts"], float) for q in s] + [np.asarray(q["pts"], float) for q in an]
         smooth = find_keels(mesh, lines, min_h=p["min_h"])
         ke = [np.asarray(q["pts"], float) for q in smooth]
         ke += [np.asarray(q["pts"], float) for q in find_rims(mesh, lines + ke, min_h=p["min_h"])]
         lines += ke                                             # smooth undersides: no edge to run a seam along
         lines = [q for q in lines if len(q)]
-        made["found"] = (lines, overhangs.small_shelves(mesh, lines, p["shelf"], near=1.2 * a), s, an, ke, r["nvox"], smooth)
-    lines, small, s, an, ke, nvox, smooth = made["found"]
+        made[found_key] = (lines, overhangs.small_shelves(mesh, lines, p["shelf"], near=1.2 * a), s, an, ke, r["nvox"], smooth, ledges)
+    lines, small, s, an, ke, nvox, smooth, ledges = made[found_key]
     everyone = lines; every = len(lines); lines = [q for q, x in zip(lines, small) if not x or (asked is not None and asked(q))]
-    small = every - len(lines)
+    small = every - len(lines) + ledges
     low = [q for q in lines if q[:, 2].max() <= p["min_h"]]     # 1 mm and lower: no anchor (user, 2026-12-06)
     lines = [q for q in lines if q[:, 2].max() > p["min_h"]]
     found = len(lines)
@@ -853,16 +941,35 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
 
     limp = made.setdefault("limp", set())        # tall and slim with no room for fins
 
-    def one(q):
-        k = q.tobytes()
+    solid = no.solid() if no is not None else None
+
+    def enters(b):
+        """What of the anchor b is in the forbidden zone, or None."""
+        x = None if solid is None or b is None else (_solid(b) ^ solid) - (_solid_of(mesh) or _solid(mesh))
+        return x if x is not None and x.volume() >= 0.02 else None
+
+    def raw(q, others):
+        k = b"raw" + q.tobytes()
         if k not in made:
             m = []
-            b = anchor(mesh, q, p, cut=False, out=out, missing=m if p["on_part"] else None, others=[o for o in everyone if o is not q])[0]
-            b = None if b is not None and _past(b, mesh, out) else b
-            b, g = brace(mesh, b, q, out, [o for o in everyone if o is not q], p)
-            made[k] = (b, m)
+            b, axis = anchor(mesh, q, p, cut=False, out=out, missing=m if p["on_part"] else None, others=others)
+            made[k] = (None if b is not None and _past(b, mesh, out) else b, axis, m)
+        return made[k]
+
+    def one(q):
+        """(line, anchor, stretches over the part), or None where the line is in the forbidden zone."""
+        k = q.tobytes() + (no.key().encode() if no is not None else b"")
+        if k not in made:
+            others = [o for o in everyone if o is not q]; ln = q
+            if no is not None:
+                ln = _clear(q, no, enters, lambda c: raw(c, others), p["free_line"])
+                if ln is None or ln.tobytes() != q.tobytes() and ln[:, 2].max() <= p["min_h"]:
+                    made[k] = None; return None
+            b, _, m = raw(ln, others)
+            full, g = brace(mesh, b, ln, out, others, p)
+            made[k] = (ln, b if enters(full) is not None else full, m)       # a fin does not go into it either
             if g is not None and g[1] > 3 * p["bend"]:
-                limp.add(k)
+                limp.add(ln.tobytes())
         return made[k]
     if threads and len(lines) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -873,8 +980,11 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
         for k, q in enumerate(lines):
             note(0.4 + 0.55 * k / len(lines), f"building anchor {k + 1} of {len(lines)}")
             done.append(one(q))
-    bodies = [b for b, _ in done]
     mid = {np.asarray(q["pts"], float).tobytes() for q in an + smooth if q["kind"] != "corner"}
+    mid |= {d[0].tobytes() for q, d in zip(lines, done) if d is not None and q.tobytes() in mid}
+    held += sum(d is None for d in done)
+    done = [d for d in done if d is not None]; lines = [d[0] for d in done]; done = [d[1:] for d in done]
+    bodies = [b for b, _ in done]
     lost = [(q, ln.tobytes() in mid) for ln, (_, m) in zip(lines, done) for q in m]       # stretches of a line with the part below, not the bed
     stood = 0; feet = {}
     if p["on_part"]:
@@ -895,6 +1005,8 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
                 made[k] = (res, at)
             feet.update(made[k][1])
             for b, ln in made[k][0]:
+                if no is not None and (no.hits(np.asarray(ln, float)).any() or enters(b) is not None):
+                    held += 1; continue
                 lines.append(ln); bodies.append(b); stood += 1
                 if across:
                     mid.add(np.asarray(ln).tobytes())

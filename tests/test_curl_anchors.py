@@ -343,6 +343,18 @@ def test_an_anchors_brim_leaves_room_for_the_next_object():
     assert first and min(LineString(P).distance(foot) for P in first) >= G.LW / 2 - 0.06      # touches at most
 
 
+def test_the_brim_keeps_out_of_a_support_blocker():
+    import trimesh
+    import zones
+    from shapely.geometry import LineString, box
+    lines = make_gcode([(0, "Part", 0, 50, 50, 10)])
+    m = trimesh.creation.box((4, 4, 4)); m.apply_translation([66, 55, 1])                   # beside the foot, on the bed
+    run = lambda no: G.anchor_gcode(lines, [dict(_item(50, 50, 0, "Part"), no=no)], log=lambda *_: None, brim=(5, 0.1))
+    near = lambda out: min(LineString(P).distance(box(64.05, 53.05, 67.95, 56.95)) for P, _ in _beads(out, G.Dialect(out), "Anchor")[0])
+    free, a = run(None); kept, b = run(zones.Zone([m]))
+    assert near(free) == 0 and near(kept) > 0.1 and 0 < b["brim"] < a["brim"]
+
+
 def test_a_fuzzy_skin_does_not_hide_the_part():
     """It moves the walls at random by its thickness on every side: over 0.3 mm in all, and no anchor was written."""
     lines = make_gcode([(0, "Part", 0, 49.8, 49.8, 10.4)])

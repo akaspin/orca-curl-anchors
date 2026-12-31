@@ -102,20 +102,18 @@ def points(mesh, threshold=DEFAULT_DEG, h=0.2, fw=0.42, step=0.3):
     return xyz, np.ones(len(xyz))
 
 
-def small_shelves(mesh, lines, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbed=0.05):
-    """For each line, whether what hangs along it (within `near`, as seam_lines finds it) is narrower than `width` in
-    plan: the lips of a groove, a thread, a marking. A line that starts at the bed is left alone: that edge comes off
-    the bed. Narrow or wide is asked where the line runs, and half of the line decides."""
+def shelves(mesh, P, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbed=0.05, bed=False):
+    """(near a wide overhang, near a narrow one) for each of the points P: narrower than `width` in plan are the lips of
+    a groove, a thread, a marking. bed: an overhang that starts at the bed counts as wide, its edge comes off the bed."""
     import trimesh
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
-    small = np.zeros(len(lines), bool)
-    hang = [i for i, q in enumerate(lines) if np.asarray(q)[:, 2].min() > zbed]
+    seen = np.zeros((2, len(P)), bool)
     o = trimesh.Trimesh(np.asarray(mesh.vertices), np.asarray(mesh.faces), process=False); o.merge_vertices()
     tri = np.asarray(o.triangles)
     d = np.nonzero((np.asarray(o.face_normals)[:, 2] <= -np.cos(np.radians(threshold))) & (tri[:, :, 2].max(1) > zbed))[0]
-    if not hang or not len(d):
-        return small
+    if not len(P) or not len(d):
+        return seen
     pos = -np.ones(len(tri), int); pos[d] = np.arange(len(d))
     e = pos[np.asarray(o.face_adjacency)]; e = e[(e >= 0).all(1)]
     n, lab = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(d), len(d))), directed=False)
@@ -130,14 +128,8 @@ def small_shelves(mesh, lines, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbe
             wide[k] = shapely.buffer(g, width / 2)
         return wide[k]
 
-    P, of = [], []
-    for i in hang:
-        q = np.asarray(lines[i], float); L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
-        t = np.linspace(0, L[-1], max(3, int(L[-1] / 0.4) + 1))
-        P.append(np.column_stack([np.interp(t, L, q[:, k]) for k in range(3)])); of.append(np.full(len(t), i))
-    P, of = np.concatenate(P), np.concatenate(of); total = np.bincount(of, minlength=len(lines))
-    by = np.zeros((2, len(lines)))                               # points near a wide overhang, near a narrow one
-    use = np.ones(n, bool); ask = np.arange(len(P)); seen = np.zeros((2, len(P)), bool)
+    down = np.minimum.reduceat(tri[order][:, :, 2].min(1), ends[:-1]) <= zbed if bed else np.zeros(n, bool)
+    use = np.ones(n, bool); ask = np.arange(len(P))
     while len(ask) and use[lab].any():                           # the nearest overhang, then the next one behind a narrow one
         f = np.nonzero(use[lab])[0]
         sub = trimesh.Trimesh(tri[f].reshape(-1, 3), np.arange(3 * len(f)).reshape(-1, 3), process=False)
@@ -145,9 +137,27 @@ def small_shelves(mesh, lines, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbe
         ok = dist <= near; ask, k, at = ask[ok], lab[f[t[ok]]], shapely.points(at[ok, :2])
         thin = np.ones(len(ask), bool)
         for q in np.unique(k):                                   # a corner is wider than the sides: point by point
-            thin[k == q] = ~(shapely.distance(wide_part(q), at[k == q]) <= 0.35)         # nan: wide nowhere
+            thin[k == q] = False if down[q] else ~(shapely.distance(wide_part(q), at[k == q]) <= 0.35)         # nan: wide nowhere
         seen[0, ask[~thin]] = True; seen[1, ask[thin]] = True
         use[np.unique(k[thin])] = False; ask = ask[thin]
+    return seen
+
+
+def small_shelves(mesh, lines, width=SHELF, threshold=DEFAULT_DEG, near=1.2, zbed=0.05):
+    """For each line, whether what hangs along it (within `near`, as seam_lines finds it) is narrower than `width`. A line
+    that starts at the bed is left alone: that edge comes off the bed. Half of the line decides."""
+    small = np.zeros(len(lines), bool)
+    hang = [i for i, q in enumerate(lines) if np.asarray(q)[:, 2].min() > zbed]
+    if not hang:
+        return small
+    P, of = [], []
+    for i in hang:
+        q = np.asarray(lines[i], float); L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+        t = np.linspace(0, L[-1], max(3, int(L[-1] / 0.4) + 1))
+        P.append(np.column_stack([np.interp(t, L, q[:, k]) for k in range(3)])); of.append(np.full(len(t), i))
+    P, of = np.concatenate(P), np.concatenate(of); total = np.bincount(of, minlength=len(lines))
+    seen = shelves(mesh, P, width, threshold, near, zbed)
+    by = np.zeros((2, len(lines)))                               # points near a wide overhang, near a narrow one
     for j in (0, 1):
         by[j] = np.bincount(of[seen[j]], minlength=len(lines))
     small[hang] = (by[1] >= total / 2)[hang] & (by[0] < total / 2)[hang]
