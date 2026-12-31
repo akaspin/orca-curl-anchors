@@ -32,7 +32,7 @@ def test_stands_on_the_shelf_below_and_is_thin_at_both_ends():
     m = shelf(at([24, 40, 3], [12, 0, 11.5]))
     (b, ln), = A.stand(m, EDGE)
     assert b.is_volume and np.allclose(np.asarray(ln)[[0, -1]], EDGE)
-    assert 12.5 < b.bounds[0][2] < 13 and b.bounds[1][2] == pytest.approx(30.4, abs=.01)
+    assert 12.5 < b.bounds[0][2] < 13 and b.bounds[1][2] == pytest.approx(30 + A.P["tip_r"], abs=.01)
     wide = [G.sections(b, [z])[0].intersection(G.Polygon([(0, -1), (40, -1), (40, 1), (0, 1)])).area / 2 for z in (13.1, 21.5, 29.9)]
     assert wide[0] == pytest.approx(0.9, abs=.1) and wide[1] > 4 and wide[2] < 1
     # it touches the part only at the ends
@@ -160,7 +160,7 @@ def test_ties_in_a_row_each_stand_on_the_bed_on_their_own(row):
 def test_a_tie_is_printed_under_all_of_its_line(row, monkeypatch):
     import test_curl_anchors as C
     m, b, lines, info = row; monkeypatch.setattr(C, "LAYERS", 50)
-    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 8], size=[24, 24]))
+    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], past=info["past"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 8], size=[24, 24]))
     g = C.make_gcode([(0, "a", 0, -12, -4, 24)])
     for dash in (None, (1.0, 1.0)):
         got = G.anchor_gcode(g, [it], log=lambda *_: None, brim=(0, 0), dash=dash)[1]
@@ -191,7 +191,7 @@ def _held(m, monkeypatch, least):
     b, lines, info = A.build_object(m, dict(A.P), log=lambda *_: None)
     assert len(lines) >= least and all(x is not None for x in info["bodies"])
     monkeypatch.setattr(C, "LAYERS", int(m.bounds[1][2] / 0.2) + 2)
-    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 0], size=[20, 20]))
+    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], past=info["past"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 0], size=[20, 20]))
     out, got = G.anchor_gcode(C.make_gcode([(0, "a", 0, -10, -10, 20)]), [it], log=lambda *_: None, brim=(0, 0))
     assert got["weld"] > 100
     st = G.Machine(); now = 0.0; on = False; laid = {}

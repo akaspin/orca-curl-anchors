@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.5.1"
+# version = "0.5.2"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -99,13 +99,13 @@ _DEFAULTS = {"enabled": True,
              "replace_supports": True,  # where an enforcer or enforcer paint asks for anchors: no supports there
              "on_part": True,         # an edge with the part itself below gets an anchor from there
              "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
-             "weld_gap": -1.0,        # factor on the gaps of the dashed weld worked out from the shrinkage: -1 = as worked out, 0 = a whole weld
+             "weld_gap": 0.0,         # factor on the gaps of the dashed weld worked out from the shrinkage: 0 = a whole weld, -1 = as worked out
              "weld_dash": -1.0,       # factor on the welded stretches between them, -1 = as worked out
              "weld_edges": True,      # dashes on the anchors along the edges too; False = only on those between them
              "weld_feet": True,       # dashes under the anchors that stand on the part
              "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
-             "brim_gap": 0.1}         # mm between that brim and the anchor / the part
+             "brim_gap": 0.0}         # mm between that brim and the anchor, 0 = fused; to the part a line's width at least
 # The plugin's own settings page in Orca's plugin dialogs (instead of the raw JSON editor). Orca
 # sandboxes it and hands it window.orca (getConfig/saveConfig/restoreDefaults/getContext/onConfig)
 # and its theme as --orca-* CSS variables (resources/web/dialog/js/plugin-config-ui.js).
@@ -147,10 +147,10 @@ _CONFIG_UI = """
   <span class="hint">an edge with the part itself below gets an anchor from there; it leaves a scar at both ends</span></div>
 <div class="row"><label for="weld_gap">Weld gaps</label>
   <span><input type="number" id="weld_gap" min="-1" max="5" step="0.1"></span>
-  <span class="hint">the weld comes in dashes and breaks off easier: where the shrinkage pulls hard the gaps are short, elsewhere longer, up to 3 mm. -1 = worked out by the plugin, 0 = no gaps, welded all along, any other number multiplies the gaps worked out</span></div>
+  <span class="hint">0 = no gaps, welded all along. With gaps the weld comes in dashes and breaks off easier: where the shrinkage pulls hard they are short, elsewhere longer, up to 3 mm. -1 = worked out by the plugin, any other number multiplies what it worked out</span></div>
 <div class="row"><label for="weld_dash">Weld length</label>
   <span><input type="number" id="weld_dash" min="-1" max="5" step="0.1"></span>
-  <span class="hint">the welded stretches between the gaps, about 2 mm. -1 = worked out by the plugin, any other number multiplies them</span></div>
+  <span class="hint">with gaps only: the welded stretches between them, about 2 mm. -1 = worked out by the plugin, any other number multiplies them</span></div>
 <div class="row"><label for="weld_edges">Dashes at the edges</label>
   <span><input type="checkbox" id="weld_edges"></span>
   <span class="hint">off = the anchors along the edges of a surface are welded whole, only those between them come in dashes</span></div>
@@ -165,7 +165,7 @@ _CONFIG_UI = """
   <span class="hint">brim around each anchor base on the first layer; 0 = no brim</span></div>
 <div class="row"><label for="brim_gap">Anchor brim gap</label>
   <span><input type="number" id="brim_gap" min="0" max="3" step="0.05"><span class="unit">mm</span></span>
-  <span class="hint">gap between that brim and the anchor and the part</span></div>
+  <span class="hint">gap between that brim and the anchor; 0 = the brim is fused to it. It keeps a line's width or more off the part</span></div>
 <div class="bar">
   <button id="restore">Restore defaults</button>
   <button id="save" class="main" disabled>Save</button>
@@ -214,7 +214,7 @@ _CONFIG_UI = """
     $("weld_dash").value = c.weld_dash;
     $("weld_interface").value = c.weld_interface;
     $("brim_width").value = c.brim_width;
-    $("brim_gap").value = c.brim_gap;
+    $("brim_gap").value = c.brim_gap === 0.1 ? 0 : c.brim_gap;       // the default of 0.5.1 and older
     saved = read();
     refresh();
   }
@@ -370,7 +370,10 @@ def _cfg(self):
         c = json.loads(self.get_config() or "{}")
     except (TypeError, ValueError):
         c = {}
-    return {**_DEFAULTS, **(c if isinstance(c, dict) else {})}
+    c = {**_DEFAULTS, **(c if isinstance(c, dict) else {})}
+    if c["brim_gap"] == 0.1:             # saved by 0.5.1 and older, where it was the default: the brim lies close by the anchor now
+        c["brim_gap"] = 0.0
+    return c
 
 
 # 10 mm holds ABS (printed). The other plastics by the slicer's own measure of warping: the length at which a
@@ -456,9 +459,9 @@ def _weld(cfg):
     """(factor on the gaps, factor on the welds) of the dashed weld, None = welded all along."""
     def one(k):
         try:
-            v = float(cfg.get(k, -1))
+            v = float(cfg.get(k, _DEFAULTS[k]))
         except (TypeError, ValueError):
-            v = -1.0
+            v = _DEFAULTS[k]
         return 1.0 if v < 0 else v
     gap = one("weld_gap")
     return (gap, one("weld_dash") or 1.0) if gap > 0 else None
@@ -570,7 +573,7 @@ def _summary(st, anchors):
         return "no edges to anchor" if not anchors else "no anchor fitted on this plate"
     n, k = st["instances"], st.get("anchors") or anchors
     obj = f" on {n} objects" if n > 1 else ""
-    out = f" ({st['left_out']} left out: inside another object)" if st.get("left_out") else ""
+    out = f" ({st['left_out']} left out: no room)" if st.get("left_out") else ""
     swap = ", in place of supports" if st.get("instead", 0) > 1 else ""
     return f"{k} anchor{'s' if k != 1 else ''}{obj}{out}: {st['length'] / 1000:.1f} m, {st['grams']:.1f} g{swap}"
 
@@ -597,13 +600,13 @@ def _reserve(it, obj):
     slices stay as they were. Returns the number of layers changed."""
     import numpy as np
     import gcode_anchors as G
-    from anchor_trees import outline
+    from anchor_trees import outline, beyond
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
     k = orca.slicing.unscale(1000000) / 1e6
     layers = list(obj.layers())
     secs = G.sections(it["body"], [L.slice_z for L in layers])
-    seen = outline(it["part"])               # an anchor is printed only under the part
+    seen = unary_union([outline(it["part"])] + [q for q, _ in beyond(it["lines"], it["bodies"], it.get("past"))])      # where an anchor is printed
     ring = lambda r: np.round(np.asarray(r.coords)[:-1, :2] / k).astype(np.int64)
     above, n = None, 0
     for L, s in zip(reversed(layers), reversed(secs)):
@@ -803,17 +806,20 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             it["why"] = f"{plastic or 'this filament'} hardly shrinks"
             return it["why"]
 
-        def search(keep=None, tag=""):
+        def search(keep=None, tag="", close=()):
             k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{tag}-{ask.key() if ask else ''}"
+            k += "-close " + hashlib.sha1(b"|".join(sorted(close))).hexdigest() if close else ""
             if k not in _CACHE:
                 made = _CACHE.setdefault(f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-made", {})
                 with contextlib.redirect_stdout(io.StringIO()):         # the fit prints per point
                     _CACHE[k] = anchor_trees.build_object(it["part"], {**anchor_trees.P, "spacing": gap, "on_part": stand},
-                                                          log=lambda *_: None, progress=note, keep=keep, made=made, asked=ask.has if ask else None, no=no or None)
+                                                          log=lambda *_: None, progress=None if close else note, keep=keep, made=made,
+                                                          asked=ask.has if ask else None, no=no or None, close=close)
             return _CACHE[k]
-        body, lines, info = search(tag=f"no {no.key()}" if no else "") if warps else search(ask.has, f"{ask.key()} no {no.key()}")
+        how = dict(tag=f"no {no.key()}" if no else "") if warps else dict(keep=ask.has, tag=f"{ask.key()} no {no.key()}")
+        body, lines, info = search(**how)
         if info.get("too_many") and warps and ask:           # a lattice: only what was asked for
-            body, lines, info = search(ask.has, f"{ask.key()} no {no.key()}")
+            how = dict(keep=ask.has, tag=f"{ask.key()} no {no.key()}"); body, lines, info = search(**how)
         bodies = info.get("bodies")
         if no and body is None and info.get("held") and not info.get("too_many"):
             it["why"] = "blocked by the support blockers"
@@ -823,7 +829,11 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             it["why"] = "no edge that curls in the support enforcers"
         if swap and body is not None:
             it["instead"] = dict(lines=[q for q in lines if not warps or ask.has(q)], zone=ask, reach=min(gap, 10.0))
-        it.update(body=body, lines=lines, bodies=bodies, mid=info.get("mid", ()), feet=info.get("feet"), anchors=len(lines), too_many=info.get("too_many", 0))
+
+        def closer(close):
+            b, _, i = search(**how, close=close)
+            return b, i.get("bodies"), i.get("past")
+        it.update(closer=closer, body=body, lines=lines, bodies=bodies, mid=info.get("mid", ()), feet=info.get("feet"), past=info.get("past"), anchors=len(lines), too_many=info.get("too_many", 0))
         return (f"seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
                 f"lower than 1 mm {info.get('low', 0)}, on small shelves {info.get('small', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, tall and slim with no room for fins {info.get('limp', 0)}, "
                 f"blocked {info.get('held', 0) if no else 0}, {'all edges' if warps else 'enforced only'}, {'in place of supports, ' if it['instead'] else ''}spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm")

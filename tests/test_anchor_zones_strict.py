@@ -11,6 +11,7 @@ import trimesh
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "curl_anchors" / "core"))
 import anchor_trees as T  # noqa: E402
+import gcode_anchors as G  # noqa: E402
 import zones as Z  # noqa: E402
 
 LEAN = 65.0                                          # of the faces, degrees from the bed: they do not hang
@@ -87,3 +88,20 @@ def test_a_whole_edge_in_a_zone_has_no_anchor(cup):
     part = cup[0]; b = trimesh.creation.box((14, 14, 40)); b.apply_translation([B + 5, B + 5, 0]); zone = Z.Zone([b])
     lines, info = _build(part, zone)
     assert len(lines) == 3 and info["held"] == 1
+
+
+def test_a_zone_that_grazes_an_edge_takes_only_the_weld_beside_it(cup):
+    """The anchor of the whole edge stays, with a notch: one that held the longest free stretch was welded at its top only
+    (heads.3mf, 2026-12-31)."""
+    laid = pytest.importorskip("test_anchor_angle").laid          # not in the exported repository
+    part = cup[0]; d = B + 7.0 / np.tan(np.radians(LEAN)); b = trimesh.creation.box((2.4, 1.85, 1.0)); b.apply_translation([d, d - 0.13 - 0.925, 7.0]); zone = Z.Zone([b])
+    lines, info = _build(part, zone)
+    at = next(i for i, q in enumerate(lines) if q[:, 0].min() > 0 and q[:, 1].min() > 0); q = lines[at]
+    assert len(lines) == 4 and q[:, 2].min() < 1.0 and q[:, 2].max() > H - 1.0 and _inside(info, zone, part) < 0.02
+    body = info["bodies"][at]; s = [x is not None and not x.is_empty for x in G.sections(body, np.arange(0.5, H - 0.6, 0.5))]
+    assert all(s)
+    got, st = laid(part, body, [q], {**info, "bodies": [body]}, no=zone)
+    cut = zone.slices([(z - 0.2, z) for z in sorted(got)])
+    assert all(t.distance(c) >= G.LW / 2 - 0.03 for z, c in zip(sorted(got), cut) if c is not None and not c.is_empty for t in got[z])
+    here = [z for z in got if min((t.distance(G.LineString(q[:, :2])) for t in got[z]), default=9) < 0.5]
+    assert 0 < st["weld"] and st["bare"] <= 0.1 * st["weld"] and min(here) < 1.5 and max(here) > H - 1.5

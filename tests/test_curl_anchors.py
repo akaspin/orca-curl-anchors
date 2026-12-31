@@ -321,7 +321,7 @@ def test_the_parts_brim_leaves_room_for_the_anchor(bbl, abs_e, feat):
     was, m0 = _beads(lines, d, feat)
     new, st = G.anchor_gcode(lines, [_item(50, 50, 0, "Part")], log=lambda *_: None, brim=(5, 0.1))
     now, m1 = _beads(new, d, feat)
-    foot = box(60.31, 51, 63, 59)
+    foot = box(60 + G.LW, 51, 63, 59)                       # a line's width off the part
     assert min(LineString(P).distance(foot) for P, _ in was) == 0
     assert min(LineString(P).distance(foot) for P, _ in now) >= G.LW / 2 + 0.08
     L = lambda b: sum(LineString(P).length for P, _ in b)
@@ -418,7 +418,7 @@ def _slope(angle, length=30.0):
 
 def _welds(line, thick=4.0, h=0.2, **k):
     L = np.linalg.norm(line[-1] - line[0]); s = np.linspace(0, L, int(L / 0.02) + 2)
-    return G.dashes(s, np.ceil((line[0][2] + s / L * (line[-1][2] - line[0][2])) / h - 1e-6).astype(int), np.full(len(s), thick), **k)
+    return G.dashes(s, np.ceil((line[0][2] + s / L * (line[-1][2] - line[0][2])) / h - 0.5 - 1e-6).astype(int), np.full(len(s), thick), **k)
 
 
 def _gaps(w):

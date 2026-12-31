@@ -60,13 +60,13 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Replace supports | on | with supports on: where an enforcer or enforcer painting gets anchors, no supports are printed; off = both |
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
-| Weld gaps | -1 | the weld comes in dashes and the plugin works out the gaps; 0 = no gaps, welded all along; any other number multiplies the gaps, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
-| Weld length | -1 | the welded stretches between the gaps, worked out too; any other number multiplies them |
-| Dashes at the edges | on | off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes |
-| Dashes at the foot | on | an anchor that stands on the part, not on the bed: its foot comes in dashes too, so it breaks off at both ends; off = the foot is welded whole |
+| Weld gaps | 0 | 0 = no gaps, welded all along; -1 = the weld comes in dashes and the plugin works out the gaps; any other number multiplies the gaps it works out, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
+| Weld length | -1 | with gaps only: the welded stretches between them, worked out too; any other number multiplies them |
+| Dashes at the edges | on | with gaps only: off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes |
+| Dashes at the foot | on | with gaps only: an anchor that stands on the part, not on the bed: its foot comes in dashes too, so it breaks off at both ends; off = the foot is welded whole |
 | Interface weld width | 0 mm | the weld is printed with the support interface filament and is this wide; 0 = with the filament of the part |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
-| Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part, and between an anchor and the part's own brim |
+| Anchor brim gap | 0 mm | gap between that brim and the anchor; 0 = fused to it. To the part the brim always keeps a line's width; the part's own brim is cut 0.1 mm off the anchor |
 
 Under a surface flatter than 30 degrees to the bed the ties are never more than 5 mm apart: between them the plastic has to
 bridge. Such a surface gets no ties across it where no place is farther than 5 mm from a wall that carries it: a slot, the
@@ -85,7 +85,8 @@ anchors, PLA, PETG, PCTG, PHA and TPU do not. Any other plastic goes by the soft
 For one part or one place use OrcaSlicer's own support tools; they work with supports switched off too:
 
 - **Support blocker** (right-click the part, Add support blocker) or **blocker painting**: nothing of an anchor there, neither its
-  weld nor its body nor its brim. An edge that runs into a blocker keeps the anchor on its longest free stretch, if that is 5 mm or more.
+  weld nor its body nor its brim. An edge that a blocker only grazes keeps its whole anchor, with a notch at the blocker. One that runs into a
+  blocker keeps the anchor on its longest free stretch, if that is 5 mm or more.
   What hangs inside a blocker asks for no anchor beside it either.
 - **Support enforcer** or **enforcer painting**: anchors there on any filament, PLA too, wherever the plugin finds an
   edge that curls, on small shelves as well. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
@@ -97,8 +98,16 @@ gets an anchor when it starts within 3 mm of the bed, is 5 mm long or more and r
 
 ## How firmly an anchor holds
 
-An anchor is welded to the part along its line, in the part's own plastic, in dashes: it breaks off easier than a whole weld. The
-plugin works the dashes out for every place of every line:
+An anchor is welded to the part along its line, in the part's own plastic, by a single line of plastic. It goes straight down in the shade of the
+part, at 60° or more to the faces beside it where there is room for that. Where there is not, it leans out from under the part, a few millimetres at the
+most and never flatter than 30° to a face: a sheet of plastic that lies along a face bakes onto it and does not come off. A bent anchor is the last
+resort. An edge with no room for any of these gets no anchor, and the message after slicing counts it.
+
+One line touches the part, a quarter of a millimetre long; right behind it the anchor is a loop, two lines wide, that runs out into a sharp point at that neck and is laid in one go with it. So it breaks off at the part and holds everywhere else.
+
+On the bed the anchor and its brim keep at least a line's width away from the part, while the brim itself is fused to the anchor.
+
+With **Weld gaps** at -1 the weld comes in dashes and breaks off easier. The plugin works them out for every place of every line:
 
 - They are counted in layers: one layer welded, then one or two left out. Where the shrinkage pulls harder two or three layers in a row are
   welded for one left out, never more. Only a line that lies in one layer, such as the edge of a level shelf, is cut along the layer: 2 mm welded, up to
@@ -111,7 +120,7 @@ plugin works the dashes out for every place of every line:
 - In a layer by layer shrinkage model such a weld covers 50 to 85 % of a line, and the edge lifts as much as with a whole weld (to 0.002 mm).
   The ends of a line carry the most, as much as those of a whole weld; between them the dashes carry up to 20 MPa instead of 12.
 
-**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 welds the whole line. With **Dashes at the edges**
+**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 (the default) welds the whole line. With **Dashes at the edges**
 off the anchors at edges and corners are welded whole and only those between them come in dashes. With **Dashes at the foot** off the anchors that stand on the part
 have a whole foot.
 
