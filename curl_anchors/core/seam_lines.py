@@ -36,16 +36,29 @@ def _reach_bed(P, ok, geo, zbed):
                 k += step
 
 
+def hangs(n1, n2, d):
+    """An edge flatter than 30 deg both faces rise from (straight down lies between their normals): the print starts
+    there in the air, all along a level edge, from its low end along a tilted one."""
+    h = np.array([-d[1], d[0]]) / max(np.hypot(d[0], d[1]), 1e-12); a, b = n1[:2] @ h, n2[:2] @ h
+    return abs(d[2]) < 0.5 * np.linalg.norm(d) and a * b < -1e-4 and n1[2] * abs(b) + n2[2] * abs(a) < -1e-3
+
+
 def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0, steep_nz=-0.866, min_h=1.0):
     """lift=None: geometry only (every edge the rule accepts, no shrink-model check)."""
     tree = cKDTree(xyz) if lift is not None else None
-    out = []
-    for c in edge_chains.chains(mesh):
+    out = []; all_chains = list(edge_chains.chains(mesh)); ends = []       # ends of the edges that start in the air
+    for c in all_chains:
+        P = np.asarray(c["pts"])
+        ends += [q for i in range(len(P) - 1) if min(P[i, 2], P[i + 1, 2]) >= zbed and c["cx"][i]
+                 and hangs(*(np.asarray(v) for v in c["fn"][i]), P[i + 1] - P[i]) for q in (P[i], P[i + 1])]
+    ends = np.array(ends).reshape(-1, 3)
+    for c in all_chains:
         P = np.asarray(c["pts"]); ok = []; geo = []; under = []
         for i in range(len(P) - 1):
             n1, n2 = (np.asarray(v) for v in c["fn"][i])
             dv = P[i + 1] - P[i]; rising = np.degrees(np.arctan2(abs(dv[2]), np.linalg.norm(dv[:2]))) >= flat_deg
             flat_face = min(n1[2], n2[2]) <= steep_nz  # near-horizontal overhang: its flat edges hold it
+            flat_face = flat_face or hangs(n1, n2, dv)
             under.append(flat_face)
             g = c["cx"][i] and min(n1[2], n2[2]) <= down and max(P[i, 2], P[i + 1, 2]) >= zbed
             geo.append(g)  # geometry only: the run may be extended down to the bed along it
@@ -69,7 +82,7 @@ def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0,
                 if np.degrees(np.arctan2(hi[2] - lo[2], np.linalg.norm((hi - lo)[:2]) + 1e-9)) >= flat_deg:
                     # a vertical always starts at the base: the bed or material going down to it. A rounded
                     # underside that hangs (its bottom is near-horizontal) is a ledge: the anchor stands on the bed
-                    if lo[2] > zbed + 0.5 and not any(under[i:j + 1]) and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
+                    if lo[2] > zbed + 0.5 and not any(under[i:j + 1]) and not (np.linalg.norm(ends - lo, axis=1) < 0.1).any() and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
                         i = j + 1; continue
                     if hi[2] - lo[2] < min_h + 0.05:  # 1 mm and lower: too low
                         i = j + 1; continue  # too low an anchor: none
@@ -108,6 +121,7 @@ def _join(polys, nd=4):
     return out
 
 
+BRIDGE = 5.0  # a face flatter than 30 deg prints as a bridge between the lines: the span that sags a layer at most
 INTERVAL_MAX = 10.0  # intermediates: gaps between neighbouring lines shorter than 10 mm, evenly (user: 7-10 mm, no calculation)
 LAMBDA_PER_DEPTH = 0.9  # decay length of a line restraint / overhang depth (anchor_spacing.py runs)
 
@@ -168,17 +182,17 @@ class _Surface:
         return q[i], d[i] ** 0.5, c[i]
 
 
-def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
+def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000, sign=1.0):
     """Line on the surface from base point Q up to the end of the incline: the line of steepest
     rise (lines of steepest rise never cross); where the surface is flatter than `flat_deg` the
     rise direction is undefined (a small tilt along the edge would pull the line lengthwise), so
     there it goes straight on (geodesic), starting across the base (`hd`, horizontal, into the
-    surface). On the surface itself, not in a plane. Ends at the surface edge."""
+    surface). On the surface itself, not in a plane. Ends at the surface edge. sign=-1: the same line downwards."""
     c, d, t = pq.on_surface(Q[None]); p = c[0]; path = [p]; prev = hd / np.linalg.norm(hd)
     cz = np.cos(np.radians(flat_deg))
     for _ in range(nmax):
         n = pq.nrm[t[0]]
-        g = np.array([0.0, 0.0, 1.0]) - n[2] * n
+        g = sign * (np.array([0.0, 0.0, 1.0]) - n[2] * n)
         if abs(n[2]) > cz or np.linalg.norm(g) < 1e-6:
             g = prev - (prev @ n) * n
         ln = np.linalg.norm(g)
@@ -186,7 +200,7 @@ def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
             break
         g /= ln
         if len(path) > 1 and g @ prev < -0.5:                     # over the crest of an arch the rise points back: this
-            path = path[:int(np.argmax([q[2] for q in path])) + 1]        # is the end, or it goes to and fro over it
+            path = path[:int(np.argmax([sign * q[2] for q in path])) + 1] # is the end, or it goes to and fro over it
             break
         c, d, t = pq.on_surface((p + h * g)[None])
         if np.linalg.norm(c[0] - p) < 0.3 * h:
@@ -196,6 +210,38 @@ def _surface_line(pq, sub, Q, hd, h=0.12, flat_deg=25.0, nmax=3000):
         if off:
             break
     return np.array(path) if len(path) > 1 else None
+
+
+def _between(pq, sub, pts, lines, gap, h, short=3.0, nmax=200):
+    """Lines where the ones that rise from the base spread apart (a cone, a ball, a corner): through the point of
+    `pts` farthest from every line, until all of them are nearer than 3/4 of `gap`. Such a line is the same line of
+    steepest rise, only cut where it comes within half of the gap to its neighbours."""
+    dens = lambda q: np.vstack([np.linspace(a_, b_, max(2, int(np.linalg.norm(b_ - a_) / 0.5) + 1)) for a_, b_ in zip(q[:-1], q[1:])])
+    held = [dens(np.asarray(q, float)) for q in lines if len(q) > 1]; new = []
+    if not held or not len(pts):
+        return new
+    d = cKDTree(np.vstack(held)).query(pts)[0]
+    for _ in range(nmax):
+        i = int(d.argmax()); P = pts[i]
+        if d[i] < 0.75 * gap:
+            break
+        # where the surface is flat the line runs as the nearest ones do
+        tan = np.zeros(3); near = sorted((np.linalg.norm(q - P, axis=1).min(), k) for k, q in enumerate(held))[:2]
+        for _, k in near:
+            q = held[k]; j = int(np.linalg.norm(q - P, axis=1).argmin()); t = q[min(j + 2, len(q) - 1)] - q[max(j - 2, 0)]
+            t = t / max(np.linalg.norm(t), 1e-9); tan += t if not tan.any() or t @ tan > 0 else -t
+        tan[2] = 0.0
+        if np.linalg.norm(tan) < 1e-6:
+            tan = np.array([1.0, 0.0, 0.0])
+        up, dn = _surface_line(pq, sub, P, tan, h=h), _surface_line(pq, sub, P, -tan, h=h, sign=-1.0)
+        q = np.vstack(([dn[:0:-1]] if dn is not None else []) + [up if up is not None else P[None]])
+        c = int(np.linalg.norm(q - P, axis=1).argmin()); far = cKDTree(np.vstack(held)).query(q)[0] >= gap / 2
+        a_ = c - int(np.argmin(np.r_[far[c::-1], False])) + 1; b_ = c + int(np.argmin(np.r_[far[c:], False]))
+        q = q[max(a_, 0):b_]
+        if len(q) > 2 and np.linalg.norm(np.diff(q, axis=0), axis=1).sum() >= short:
+            new.append(q); held.append(q); d = np.minimum(d, cKDTree(q).query(pts)[0])
+        d[np.linalg.norm(pts - P, axis=1) < gap / 4] = 0.0
+    return new
 
 
 def _fine(v, f, a, many=1_000_000):
@@ -247,7 +293,12 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
     if not len(idx):
         return []
     pos = -np.ones(len(o.faces), int); pos[idx] = np.arange(len(idx))
-    adj = o.face_adjacency; both = dn[adj[:, 0]] & dn[adj[:, 1]]; e = pos[adj[both]]
+    adj = o.face_adjacency; both = dn[adj[:, 0]] & dn[adj[:, 1]]
+    # two overhangs that rise from an edge in the air are two surfaces, each with its base there
+    FN = o.face_normals; EV = np.diff(o.vertices[o.face_adjacency_edges], axis=1)[:, 0]
+    for i in np.nonzero(both & (o.face_adjacency_angles > np.radians(10.0)))[0]:
+        both[i] = not hangs(FN[adj[i, 0]], FN[adj[i, 1]], EV[i])
+    e = pos[adj[both]]
     g = sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(idx), len(idx)))
     nc, lab0 = connected_components(g, directed=False)
     lab = -np.ones(len(o.faces), int); lab[idx] = lab0
@@ -268,8 +319,6 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
             continue
         nzm = np.median(MN[fk][:, 2])
         shallow = nzm <= steep_nz  # near-horizontal: held by its flat edge seams, cross lines only where it rises from the bed
-        if nzm <= -0.9962:         # flatter than 5 deg: a ceiling, not a slope
-            continue
         sub = m.submesh([fk], append=True)
         # boundary of the surface: original edges with the surface on one side only. Upper boundary
         # = where the surface hangs from material above: the neighbouring face outside it rises
@@ -284,9 +333,13 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
         bnd = bnd_all[up & (np.maximum(e0[:, 2], e1[:, 2]) >= zbed)]
         dv = V[bnd[:, 1]] - V[bnd[:, 0]]
         flat = np.degrees(np.arctan2(np.abs(dv[:, 2]), np.linalg.norm(dv[:, :2], axis=1))) < flat_deg
+        in_f = np.where(inc[adj[one, 0]], adj[one, 0], adj[one, 1]); nin, nout = o.face_normals[in_f], o.face_normals[out_f]
+        low = np.array([hangs(a_, b_, d_) for a_, b_, d_ in zip(nin, nout, ev)], bool) & (e0[:, 2] >= zbed)   # the print starts here, in the air
         spines = [q for q in _join([V[b] for b in bnd[flat]]) if len(q) > 1]
-        if not spines:
-            continue
+        if not spines:                 # nothing over its edges: a free upper edge, or the ceiling of a blind pocket (walls down all around)
+            turn = (nout * (OC[in_f] - e0)).sum(1) < -1e-6
+            if not (turn & (np.minimum(e0[:, 2], e1[:, 2]) > zbed + 0.5)).any():
+                continue
         # free lift: along the spine, the max lift of the surface in a thin slab across it at each
         # position (the lift profile along the length); f0 = its median (not the corner peak)
         own = np.zeros(0, int) if geo_only else np.unique(np.concatenate([np.asarray(x, int) for x in tree.query_ball_point(sub.triangles_center, 1.2 * a) if x] or [np.zeros(0, int)]))
@@ -301,22 +354,33 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                     sl = own[np.abs((xyz[own] - Q) @ tg) < a / 2]
                     if len(sl):
                         prof.append(lift[sl].max())
-        f0 = float(np.median(prof)) if prof else (np.inf if geo_only else 0.0)
+        f0 = float(np.median(prof)) if prof else (np.inf if geo_only else 0.0 if spines else float(lift[own].max(initial=0.0)))
         area_plan = float((sub.area_faces * np.abs(sub.face_normals[:, 2])).sum())
         span = sum(np.linalg.norm(np.diff(q, axis=0), axis=1).sum() for q in spines)
         depth = area_plan / max(span, 1e-9)
         if not dense and f0 <= T:
             continue
+        if shallow and not dense and spines and sub.bounds[0][2] > zbed + 0.5:
+            # walls that go down from its edge carry it: no farther than 5 mm from one, a narrow shelf, the ceiling of
+            # a slot or the seat of a bolt head, it needs its edge seams at most
+            root = bnd_all[(nout * (OC[in_f] - e0)).sum(1) > 1e-6]
+            rim = [np.linspace(V[p], V[q], max(2, int(np.linalg.norm(V[q] - V[p]) / a) + 1)) for p, q in root]
+            if rim and 2 * cKDTree(np.vstack(rim)).query(m.triangles_center[fk])[0].max() < INTERVAL_MAX:
+                continue
         st = dense or step or INTERVAL_MAX
+        if shallow and not dense:
+            st = min(st, BRIDGE)
         # base of the incline = lower boundary of the surface (outside it the neighbour does not rise:
         # bed, step, the surface going on down to material). Lines start there and run up to the
         # end of the incline without a break; spread evenly between the vertical seams (edges).
-        bb = bnd_all[~up]
-        if not len(bb):
+        bb = bnd_all[~up & ~low]
+        afloat = shallow and not dense and bool(spines)      # a level underside with nothing below its edges: no base to start from
+        if not len(bb) and not low.any() and not afloat:
             continue
         dvb = V[bb[:, 1]] - V[bb[:, 0]]
         bb = bb[np.degrees(np.arctan2(np.abs(dvb[:, 2]), np.linalg.norm(dvb[:, :2], axis=1))) < flat_deg]
-        bases = [q for q in _join([V[b] for b in bb]) if len(q) > 1]
+        bases = [q for q in _join([V[b] for b in bnd_all[low]]) if len(q) > 1]; nlow = len(bases)
+        bases += [q for q in _join([V[b] for b in bb]) if len(q) > 1]
         feet = np.array([min(s["pts"], key=lambda p: p[2]) for s in (seam_list or [])]).reshape(-1, 3)
         pq = _Surface(sub); cuts = []; tags = []; SC = np.asarray(sub.triangles_center)
         for bi, q in enumerate(bases):
@@ -353,20 +417,17 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                 if best is None or len(best) < 3:
                     continue
                 foot, top = best[0], best[best[:, 2].argmax()]
-                if top[2] - foot[2] < min_h + 0.05:  # 1 mm and lower: too low
+                if top[2] - (0.0 if shallow else foot[2]) < min_h + 0.05:  # 1 mm and lower: too low
                     continue  # too low an anchor: none at all
-                if shallow:
-                    if foot[2] > zbed:
-                        continue
-                elif np.degrees(np.arctan2(top[2] - foot[2], np.linalg.norm((top - foot)[:2]) + 1e-9)) < flat_deg:
+                if not shallow and np.degrees(np.arctan2(top[2] - foot[2], np.linalg.norm((top - foot)[:2]) + 1e-9)) < flat_deg:
                     continue  # does not rise: not a vertical
-                if foot[2] > zbed + 0.5:  # base must stand on the bed or on material going down to it
+                if foot[2] > zbed + 0.5 and bi >= nlow:  # base must stand on the bed or on material going down to it
                     probe = foot + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])
                     if not solid.contains(probe).any():
                         continue
-                if any(np.linalg.norm(c[0] - foot) < 1.0 or np.linalg.norm(c[-1] - best[-1]) < 1.0 for c in cuts):
+                if any(min(np.linalg.norm(c[0] - foot), np.linalg.norm(c[-1] - foot)) < 1.0 or np.linalg.norm(c[-1] - best[-1]) < 1.0 for c in cuts):
                     continue
-                cuts.append(best); tags.append((bi, t))
+                cuts.append(best); tags.append((bi, t, t in corners))
         # lines must not cross: drop the one crossing the most others until none cross
         if len(cuts) > 1:
             kt = [cKDTree(c) for c in cuts]
@@ -378,7 +439,15 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
                     break
                 alive[int(cnt_x.argmax())] = False
             cuts = [c for c, al in zip(cuts, alive) if al]; tags = [tg_ for tg_, al in zip(tags, alive) if al]
-        out += [dict(kind="mid", pts=np.round(c, 3).tolist(), step=round(st, 2), f0=round(f0, 3), depth=round(depth, 2), comp=k, base=tg_[0], t=round(float(tg_[1]), 3)) for c, tg_ in zip(cuts, tags)]
+        if not dense:
+            bad = fk if geo_only else fk[flift[fk] >= T]
+            nb = [np.asarray(s["pts"], float) for s in (seam_list or [])]
+            box = sub.bounds + np.array([[-1.0], [1.0]])                        # seams that run along this surface
+            nb = [s for s in nb if ((s >= box[0]) & (s <= box[1])).all(1).any()]
+            pts = np.asarray(m.triangles_center)[bad]
+            for q in _between(pq, sub, pts[pts[:, 2] > min_h], nb + cuts, st, min(0.15, a / 4)):
+                cuts.append(q); tags.append((-1, 0.0, False))
+        out += [dict(kind="corner" if tg_[2] else "mid", pts=np.round(c, 3).tolist(), step=round(st, 2), f0=round(f0, 3), depth=round(depth, 2), comp=k, base=tg_[0], t=round(float(tg_[1]), 3)) for c, tg_ in zip(cuts, tags)]
     return (out, metas) if dense else out
 
 

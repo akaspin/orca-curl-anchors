@@ -54,7 +54,7 @@ def test_an_edge_wholly_over_the_part_is_not_led_around_it():
     for dy in (0.0, -0.02):
         m = shelf(at([24, 40 + dy, 3], [12, 0, 11.5]))
         _, lines, i = A.build_object(m, log=lambda *_: None)
-        assert i["stood"] == 3 and len(lines) == len(i["bodies"]) == 6
+        assert i["stood"] >= 3 and len(lines) == len(i["bodies"]) >= 6
         lost = []
         assert A.anchor(m, EDGE, cut=False, missing=lost)[0] is None and len(lost) == 1
 
@@ -82,6 +82,175 @@ def test_holes_and_windows_take_none():
     assert A.boxed(window, [[-10, 3, 21], [10, 3, 21]]) and not A.boxed(shelf(at([24, 40, 3], [12, 0, 11.5])), EDGE)
     for m in (hole, window):
         assert A.build_object(T.Trimesh(m.vertices, m.faces), log=lambda *_: None)[2]["stood"] == 0
+
+
+def test_the_free_edge_of_a_shelf_across_from_a_post_gets_one():
+    """Walls on both sides, but nothing carries the edge: it curls. With a roof from wall to wall it does not."""
+    floor = at([60, 40, 3], [28, 0, 1.5]); post = at([4, 40, 40], [36, 0, 20]); q = np.array(EDGE)
+    assert not A.boxed(shelf(floor, post), q)
+    assert A.boxed(shelf(floor, post, at([36, 40, 3], [18, 0, 31.5])), q)            # a ceiling
+    assert A.boxed(shelf(floor, at([4, 40, 40], [24, 0, 20])), q)                     # a 2 mm slot
+
+
+@pytest.fixture
+def standing(monkeypatch):
+    """A shelf 5 mm over a floor of the same part, the anchor of its front edge on that floor, and the sliced plate."""
+    import test_curl_anchors as C
+    monkeypatch.setattr(C, "LAYERS", 40)
+    m = join(at([4, 14, 8], [2, 7, 4]), at([14, 14, 1], [7, 7, 0.5]), at([14, 14, 2], [7, 7, 7]))
+    feet = {}; (b, ln), = A.stand(m, [[14.0, 0, 6], [14.0, 14, 6]], feet=feet)
+    it = dict(part=m, body=b, lines=[np.asarray(ln)], bodies=[b], feet=feet, index=0, name="a", ref=dict(z=0.6, center=[7, 7], size=[14, 14]))
+    return C, C.make_gcode([(0, "a", 0, 0, 0, 14)]), it
+
+
+def _on(lines, z):
+    """mm of anchor on the layer z."""
+    s = 0.0; now = 0.0; on = False; st = G.Machine()
+    for ln in lines:
+        now = float(ln[11:]) if ln.startswith("; Z_HEIGHT:") else now
+        on = (on or ln == "; ANCHOR_START") and ln != "; ANCHOR_END"
+        q = st.feed(ln); s += np.hypot(q[2] - q[0], q[3] - q[1]) if q and on and abs(now - z) < 1e-6 else 0.0
+    return s
+
+
+def test_a_foot_on_the_part_comes_in_dashes(standing):
+    C, g, it = standing; feet = it["feet"]; F, = feet.values()
+    assert np.allclose(F[:, 2], 1.0) and np.allclose(F[:, 3], 1.0)
+    tops = np.round(np.arange(1, 41) * 0.2, 4); P = dict(zip(tops, G.sections(it["part"], tops - 0.1)))
+    off = lambda **k: G.welds_of(it["lines"], tops, P, 5.0, 0.7, feet=feet, **k)[1]
+    gap = [q.area / (2 * G.APART) for *_, q in off()]
+    assert max(gap) <= G.GAP_MAX + 0.05 and 0.1 < sum(gap) / 14 < 0.6
+    assert off(gap=0) == [] and off(mid=set(), edges=False)          # in dashes on the part even where the edge above is whole
+    run = lambda **k: G.anchor_gcode(g, [it], log=lambda *_: None, brim=(5, 0.1), **k)
+    whole, a = run(); dash, b = run(dash=(1.0, 1.0)); foot_whole, _ = run(dash=(1.0, 1.0), dash_feet=False)
+    assert a["brim"] == b["brim"] == 0 and _on(whole, 0.2) == 0                         # no brim: it is not on the bed
+    assert 0.3 * _on(whole, 1.2) < _on(dash, 1.2) < 0.85 * _on(whole, 1.2)
+    assert _on(foot_whole, 1.2) == pytest.approx(_on(whole, 1.2)) and _on(dash, 1.4) > 0.95 * _on(whole, 1.4)
+
+
+def test_a_foot_in_the_interface_filament_is_whole(standing):
+    C, g, it = standing
+    run = lambda k: G.anchor_gcode(C._with_interface(g, k), [it], log=lambda *_: None, brim=(0, 0), dash=(1.0, 1.0), interface=1.2)[0]
+    with_, without = C._tools_of_the_anchor(run([6]))[0], C._tools_of_the_anchor(run([20]))[0]
+    whole = _on(G.anchor_gcode(g, [it], log=lambda *_: None, brim=(0, 0))[0], 1.2)
+    assert set(with_[1.2]) == {1} and with_[1.2][1] > 2 * 13 * 0.9                      # all along, two lines or more
+    assert set(without[1.2]) == {0} and without[1.2][0] < 0.85 * whole
+
+
+@pytest.fixture(scope="module")
+def row():
+    """A level shelf 26 mm out, 8 mm over the bed, with its ties, 5 mm apart or closer."""
+    m = join(at([24, 4, 8], [0, -2, 4]), at([24, 30, 2], [0, 11, 9]))
+    b, lines, info = A.build_object(m, dict(A.P), log=lambda *_: None)
+    return m, b, lines, info
+
+
+def test_ties_in_a_row_each_stand_on_the_bed_on_their_own(row):
+    """User, 2026-12-30: "did you look at their bases". Run together, wide feet were one hollow box and the ties began in the
+    air: 13.5 of 26 mm of each was printed."""
+    m, b, lines, info = row
+    mid = [B for q, B in zip(lines, info["bodies"]) if q.tobytes() in info["mid"]]
+    assert len(mid) >= 4
+    for z in (0.3, 4.0, 7.0):
+        s = [G.sections(B, [z])[0] for B in mid]
+        assert G.unary_union(s).area == pytest.approx(sum(q.area for q in s), rel=1e-6)
+        assert min(p.distance(q) for i, p in enumerate(s) for q in s[:i]) > 0.8
+
+
+def test_a_tie_is_printed_under_all_of_its_line(row, monkeypatch):
+    import test_curl_anchors as C
+    m, b, lines, info = row; monkeypatch.setattr(C, "LAYERS", 50)
+    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 8], size=[24, 24]))
+    g = C.make_gcode([(0, "a", 0, -12, -4, 24)])
+    for dash in (None, (1.0, 1.0)):
+        got = G.anchor_gcode(g, [it], log=lambda *_: None, brim=(0, 0), dash=dash)[1]
+        assert got["weld"] > 100 and got["bare"] <= 0.02 * got["weld"]
+
+
+def test_a_dodecahedron_on_its_face_is_held_and_nothing_hangs(monkeypatch):
+    """The heads of the insole table (user, 2026-12-30: ribbons, holes and pieces in the air). Its lower walls lean out by
+    27 deg, so a line fits only beside the edge."""
+    g = (1 + 5 ** 0.5) / 2
+    V = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)] +
+                 [q for a in (-1, 1) for b in (-1, 1) for q in ([0, a / g, b * g], [a / g, b * g, 0], [a * g, 0, b / g])]) * 9
+    m = T.convex.convex_hull(V); n = np.array([0, 1, g]) / np.hypot(1, g)
+    m.apply_transform(T.geometry.align_vectors(n, [0, 0, -1])); m.apply_translation([0, 0, -m.bounds[0][2]])
+    assert _held(m, monkeypatch, 5) <= 0.05
+
+
+def test_a_prism_that_widens_upwards_gets_no_dabs_on_the_part_alone(monkeypatch):
+    """Its top falls between two layers: the last three layers of a weld must not lie on the part with no anchor under them."""
+    a = np.linspace(0, 2 * np.pi, 8, endpoint=False); c = np.c_[np.cos(a), np.sin(a)]
+    m = T.convex.convex_hull(np.vstack([np.c_[c * 8.2, np.zeros(8)], np.c_[c * 18.72 + [-2.44, -0.4], np.full(8, 10.84)]]))
+    assert _held(m, monkeypatch, 8) <= 0.02
+
+
+def _held(m, monkeypatch, least):
+    """Build the anchors, write them, and look that every line lies on the anchor or the part below. Returns the bare share."""
+    import test_curl_anchors as C
+    b, lines, info = A.build_object(m, dict(A.P), log=lambda *_: None)
+    assert len(lines) >= least and all(x is not None for x in info["bodies"])
+    monkeypatch.setattr(C, "LAYERS", int(m.bounds[1][2] / 0.2) + 2)
+    it = dict(part=m, body=b, lines=lines, bodies=info["bodies"], mid=info["mid"], index=0, name="a", ref=dict(z=0.6, center=[0, 0], size=[20, 20]))
+    out, got = G.anchor_gcode(C.make_gcode([(0, "a", 0, -10, -10, 20)]), [it], log=lambda *_: None, brim=(0, 0))
+    assert got["weld"] > 100
+    st = G.Machine(); now = 0.0; on = False; laid = {}
+    for ln in out:
+        now = float(ln[11:]) if ln.startswith("; Z_HEIGHT:") else now
+        on = (on or ln == "; ANCHOR_START") and ln != "; ANCHOR_END"
+        q = st.feed(ln)
+        if q and on and np.hypot(q[2] - q[0], q[3] - q[1]) > 0.01:
+            laid.setdefault(round(now, 3), []).append(G.LineString([q[:2], q[2:4]]))
+    zs = sorted(laid); part = dict(zip(zs, G.sections(m, np.array(zs) - 0.1)))
+    for lo, hi in zip(zs[:-1], zs[1:]):
+        below = G.unary_union([q.buffer(0.3) for q in laid[lo]])
+        assert max(q.difference(below.union((part[lo] or G.Polygon()).buffer(0.3))).length for q in laid[hi]) < 1.0
+        assert all(q.intersects(below) for q in G.polys(G.unary_union([q.buffer(0.21) for q in laid[hi]])))      # no dabs on the part alone
+    return got["bare"] / got["weld"]
+
+
+def test_a_weld_line_inside_anchors_grown_together_has_a_wall_under_it():
+    """Two anchors run together into one wide foot: the line in the middle of it is held from the bed up, not by the rim."""
+    big = G.Polygon([(0, 0), (20, 0), (20, 20), (0, 20)]); zs = [round(0.2 * k, 4) for k in range(1, 16)]
+    line = np.array([[3.0, 10.0, 2.0], [17.0, 10.0, 3.0]]); A_ = {z: big for z in zs}
+    assert G.props(A_, {}, big.buffer(1)) == {}
+    got = G.props(A_, {}, big.buffer(1), [line])
+    assert min(got) == 0.2 and sum(G.LineString(q).length for q in got[0.2]) == pytest.approx(14, abs=0.5)
+    assert all(abs(np.asarray(q)[:, 1] - 10).max() < 0.05 for v in got.values() for q in v)
+
+
+def test_an_anchor_left_past_the_outline_is_not_built():
+    """Along the outline an anchor may lean out of it whole: one thin line would be left, which holds nothing."""
+    m = T.creation.box([20, 20, 10]); m.apply_translation([0, 0, 5]); out = A.outline(m).buffer(0.3)
+    b = T.creation.box([1.5, 8, 10]); b.apply_translation([10.95, 0, 5])
+    assert A._past(b, m, out)
+    assert not A._past(b, m, out.buffer(1.5))
+
+
+def test_walls_go_down_under_what_would_start_on_nothing():
+    """Two wide feet run together at the bottom and part 5 mm up: the walls between them go on down to the bed."""
+    big = G.Polygon([(0, 0), (20, 0), (20, 20), (0, 20)]); two = big.difference(G.Polygon([(8, -1), (12, -1), (12, 21), (8, 21)]))
+    zs = [round(0.2 * k, 4) for k in range(1, 51)]; A_ = {z: big if z < 5 else two for z in zs}
+    got = G.props(A_, {}, big.buffer(1))
+    assert min(got) == 0.2 and max(got) == pytest.approx(4.8)
+    assert all(sum(G.LineString(q).length for q in got[z]) == pytest.approx(37.6, abs=2) for z in (0.2, 2.0, 4.8))
+    assert G.props({z: two for z in zs}, {}, big.buffer(1)) == {}
+
+
+def test_anchors_meet_in_an_arc_and_not_in_a_corner():
+    """User, 2026-12-30: at every sharp turn the printer is thrown about; the lines are to run smooth, as in tree supports."""
+    ribs = [G.Polygon([(x, 0), (x + 1.2, 0), (x + 1.2, 20), (x, 20)]) for x in (0, 5, 10)]
+    sec = G.unary_union(ribs + [G.Polygon([(0, 18), (11.2, 18), (11.2, 22), (0, 22)])]); zs = [round(0.2 * k, 4) for k in range(1, 41)]
+    roof = G.Polygon([(-5, -5), (20, -5), (20, 30), (-5, 30)]); P = {round(0.2 * k, 4): roof for k in range(41, 45)}
+    got = G.rounded({z: sec for z in zs}, P)
+    gap = G.Polygon([(1.2, 0), (5, 0), (5, 18), (1.2, 18)])
+    left = gap.difference(got[1.0])
+    assert left.area > 0.93 * gap.area and left.bounds[3] > 17.9                       # the gap stays open
+    inner = [p for p in G.paths_for(got[1.0], False)]; assert len(inner) == 1
+    P0 = np.asarray(inner[0]); near = P0[(P0[:, 1] > 10) & (P0[:, 1] < 19) & (P0[:, 0] > 1) & (P0[:, 0] < 5.2)]
+    d = np.diff(near, axis=0); a = np.degrees(np.unwrap(np.arctan2(d[:, 1], d[:, 0])))
+    assert np.abs(np.diff(a)).max() < 25                                              # 90 before
+    assert got[8.0].difference(sec).area < 0.02                                        # right under the part nothing is added
 
 
 def test_an_edge_no_anchor_fits_on_gets_no_weld():
@@ -179,3 +348,64 @@ def test_a_narrow_chamfer_on_the_bed_keeps_its_anchors():
     q = [np.array([[10., 0, 0], [11., 0, 1.2]]), np.array([[11.5, -5, 5], [11.5, 5, 5]])]
     assert O.small_shelves(m, q, 2.0).tolist() == [False, True] and O.small_shelves(m, q, 1.4).tolist() == [False, False]
     assert O.small_shelves(m, [], 2.0).tolist() == [] and not O.small_shelves(at((9, 9, 9), (0, 0, 4.5)), q[1:]).any()
+
+
+def test_an_outline_is_never_taken_for_another():
+    """The cache of shrunk outlines went by address, and a freed outline leaves its address to the next part."""
+    from shapely.geometry import box as rect
+    for k in range(300):
+        out = rect(0, 0, 10 + k, 10)
+        assert A._shrunk(out, 1.0).bounds == pytest.approx((1, 1, 9 + k, 9))
+        del out
+
+
+def _tall(h, wide=30, long=6):
+    """A short shelf high up on a post."""
+    return join(at([8, wide, h + 6], [-4, 0, h / 2 + 3]), at([24, long, 4], [10, 0, h + 2]))
+
+
+def _give(m):
+    """mm per N at the weld of every anchor, and the anchors."""
+    _, lines, i = A.build_object(m, log=lambda *_: None)
+    got = [(A._bends(A._solid(b), b.bounds[0][2] + 0.1, float(np.min(q[:, 2])) - 0.5), b) for q, b in zip(lines, i["bodies"]) if b is not None and np.min(q[:, 2]) - b.bounds[0][2] > 15]
+    return [g[0] for g, _ in got], [b for _, b in got], i
+
+
+def test_how_far_a_post_gives():
+    """A square post, printed as a tube one line thick: L^3 / (3 E I)."""
+    b = at([3, 3, 60], [0, 0, 30])
+    assert A._bends(A._solid(b), 0, 60, 60)[0] == pytest.approx(60 ** 3 / (3 * 2000 * (3 ** 4 - 2.16 ** 4) / 12), rel=.02)
+
+
+@pytest.mark.parametrize("h", [40, 90])
+def test_a_tall_anchor_is_stiff_enough_for_the_nozzle(h, monkeypatch):
+    stiff, bodies, i = _give(_tall(h, long=16))
+    assert stiff and np.median(stiff) <= 1.0 and max(stiff) <= 3.0 and i["limp"] == 0
+    monkeypatch.setitem(A.P, "bend", 0)
+    bare, _, _ = _give(_tall(h, long=16))
+    assert max(bare) > 4 * max(stiff)
+
+
+def test_fins_keep_off_the_part_and_inside_its_outline():
+    m = _tall(60); out = A.outline(m)
+    for b in _give(m)[1]:
+        v = b.vertices[(b.vertices[:, 2] > 1) & (b.vertices[:, 2] < 55)]
+        assert T.proximity.signed_distance(m, v).max() < -0.09
+        s = G.sections(b, [20.0])[0]
+        assert s.difference(out.buffer(0.1)).area < 0.05 * s.area
+
+
+def test_a_low_anchor_has_no_fins(monkeypatch):
+    m = shelf(at([24, 40, 3], [12, 0, 16.5])); vol = lambda: sum(b.volume for b in A.build_object(m, log=lambda *_: None)[2]["bodies"] if b is not None)
+    a = vol(); monkeypatch.setitem(A.P, "bend", 0)
+    assert vol() == pytest.approx(a)
+
+
+def test_no_layer_of_an_anchor_goes_missing(monkeypatch):
+    """trimesh drops an outline it cannot mend: its section is taken another way."""
+    m = shelf(); b = A.build_object(m, log=lambda *_: None)[0]; zs = np.arange(0.5, 29, 3.0); want = [g.area for g in G.sections(b, zs)]
+    from trimesh.path.path import Path2D
+    full = Path2D.polygons_full
+    monkeypatch.setattr(Path2D, "polygons_full", property(lambda self: []))
+    got = G.sections(b, zs)
+    assert all(g is not None for g in got) and np.allclose([g.area for g in got], want, rtol=.01)

@@ -4,8 +4,10 @@ An OrcaSlicer plugin against corner and edge curl on materials that shrink (ABS,
 
 Shrinkage lifts the edges that hang over the bed. The plugin finds those edges where the slicer's
 own support detection sees overhangs; a smooth round underside, such as a lying cylinder, gets them
-along its lowest line, and a wide flat one with rounded rims, such as a tray on a stem, around the flat. A nearly flat
-underside that rises from the bed (5 to 30 degrees) gets ties across the slope as well as along its far edge. Under each one it prints a thin drop-shaped tie: the tip
+along its lowest line, and a wide flat one with rounded rims, such as a tray on a stem, around the flat. A shelf, level
+or sloped either way, a bridge and a plate leaning over the bed get ties along the edges and whole ties between them, from
+the root to the free edge: they hold the surface against sagging as well as against lifting. On a cone, a ball or a
+corner, where the ties would spread apart, there are more of them higher up. Under each one it prints a thin drop-shaped tie: the tip
 on the part's edge, the bulb on the bed, with a brim around the bulb. An edge with the part itself below,
 such as a shelf over a shelf, gets a tie that stands on the part. The ties go straight into
 the G-code as their own line type, `Anchor`, so the model and the 3MF stay untouched.
@@ -58,8 +60,17 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Replace supports | on | with supports on: where an enforcer or enforcer painting gets anchors, no supports are printed; off = both |
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
+| Weld gaps | -1 | the weld comes in dashes and the plugin works out the gaps; 0 = no gaps, welded all along; any other number multiplies the gaps, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
+| Weld length | -1 | the welded stretches between the gaps, worked out too; any other number multiplies them |
+| Dashes at the edges | on | off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes |
+| Dashes at the foot | on | an anchor that stands on the part, not on the bed: its foot comes in dashes too, so it breaks off at both ends; off = the foot is welded whole |
+| Interface weld width | 0 mm | the weld is printed with the support interface filament and is this wide; 0 = with the filament of the part |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0.1 mm | gap between that brim and the anchor and the part, and between an anchor and the part's own brim |
+
+Under a surface flatter than 30 degrees to the bed the ties are never more than 5 mm apart: between them the plastic has to
+bridge. Such a surface gets no ties across it where no place is farther than 5 mm from a wall that carries it: a slot, the
+seat of a bolt head, a narrow ledge. Nor does the ceiling of a blind pocket.
 
 The part's own brim is OrcaSlicer's usual setting; where an anchor stands in it (or in a skirt), the brim is cut out around the anchor. The anchors print at 40 mm/s, 30 on the first
 layer; their retraction, z-hop, travel speed and accelerations come from the printer and process profiles.
@@ -68,8 +79,8 @@ layer; their retraction, z-hop, travel speed and accelerations come from the pri
 
 Only parts of a filament that shrinks. The plugin looks at the shrinkage in the filament preset (Filament settings,
 Shrinkage XY): 99.3 % for ABS means it shrinks by 0.7 %, and that is over the least shrinkage of 0.4 %. Most stock presets
-leave it at 100 %, ABS included; then the softening temperature of the preset decides, 85 °C and up gets anchors
-(ABS, ASA, PC, most nylons do; PLA, PETG and TPU do not). Parts of different filaments on one plate are judged each by its own.
+leave it at 100 %, ABS included; then the kind of plastic decides: ABS, ASA, PC, nylon, PP, PE, POM, PPA, PPS, PET, PEEK, PEKK and PEI get
+anchors, PLA, PETG, PCTG, PHA and TPU do not. Any other plastic goes by the softening temperature of the preset, 85 °C and up gets anchors. Parts of different filaments on one plate are judged each by its own.
 
 For one part or one place use OrcaSlicer's own support tools; they work with supports switched off too:
 
@@ -79,6 +90,43 @@ For one part or one place use OrcaSlicer's own support tools; they work with sup
   edge that curls, on small shelves as well. OrcaSlicer may warn that enforcers are used while supports are off: that is fine here.
 
 An anchor belongs to the place when at least half of its edge line does.
+
+## How firmly an anchor holds
+
+An anchor is welded to the part along its line, in the part's own plastic, in dashes: it breaks off easier than a whole weld. The
+plugin works the dashes out for every place of every line:
+
+- They are counted in layers: one layer welded, then one or two left out. Where the shrinkage pulls harder two or three layers in a row are
+  welded for one left out, never more. Only a line that lies in one layer, such as the edge of a level shelf, is cut along the layer: 2 mm welded, up to
+  3 mm left out.
+- The pull is strongest at the free end of a line and fades towards its root, where the part or the bed holds the edge anyway. So the dashes
+  are dense at the free end and thin out to the root. A line with two free ends is dense at both. The pull grows with the thickness of the part above, with the distance
+  to the next anchor and with the shrinkage of the filament (its preset, or the usual figure where that is left at 100 %). A free end is always welded for 2 to 3 mm.
+- Anchors at the edges and corners of the part, sharp or rounded, take about twice the pull and are welded closer.
+- An anchor that stands on the part has a second weld, at its foot, in dashes of the same kind. It gets no brim: the part under it is its brim.
+- In a layer by layer shrinkage model such a weld covers 50 to 85 % of a line, and the edge lifts as much as with a whole weld (to 0.002 mm).
+  The ends of a line carry the most, as much as those of a whole weld; between them the dashes carry up to 20 MPa instead of 12.
+
+**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 welds the whole line. With **Dashes at the edges**
+off the anchors at edges and corners are welded whole and only those between them come in dashes. With **Dashes at the foot** off the anchors that stand on the part
+have a whole foot.
+
+**Interface weld width**: the weld is printed with the filament set as Support interface filament, in the same tool change OrcaSlicer
+  makes for it, so no change is added. It needs supports switched on for the part and Top Z distance 0, and works on the layers where OrcaSlicer
+  prints support interface under this part; on the others the weld stays in the part's plastic. Such a weld holds less, so it is wider
+  (1.2 mm is three lines) and has no gaps. The same goes for the foot of an anchor on the part.
+
+Where anchors run into each other their walls meet in an arc and not in a corner, as in tree supports, so the nozzle keeps its speed there.
+Each anchor under a wide surface goes down to the bed as a wall of its own.
+
+Neither the dashes nor the interface weld has been compared on printed parts yet: start with a test piece.
+
+## Tall anchors
+
+A tall slim anchor gives when the nozzle pushes on the edge it holds. The plugin works out how far, as for a post one line thick in the wall,
+and where it is more than 1 mm per newton it adds fins: upright walls that widen towards the bed and touch neither the part nor the space
+outside its outline. A 90 mm anchor that gave 145 mm per newton gives 4 with them. Where there is no room for fins the anchor stays as it is,
+and the message counts it as "tall and slim with no room for fins": look at those before a long print.
 
 ## How it works
 
@@ -133,11 +181,11 @@ OrcaSlicer builds the supports, the plugin shows it the places of the anchors as
 the supports go around them. The anchors themselves are written into the finished G-code, after the supports, and a
 support line that still touches an anchor is cut there. On the first layer the supports stand on the bed and
 the anchors' brim fills what they leave free. The supports or their interface may be of
-another filament: the anchors keep the filament of the part's walls.
+another filament: the anchors keep the filament of the part's walls, unless the interface weld is on.
 
 An anchor has no interface layers and no gap, neither at the top nor at the bottom. A support carries from below and
 has to come off clean, so it may stand a little apart; an anchor pulls the edge down and holds only where it is
-fused to it, in the same plastic.
+fused to it. The exception is the interface weld, see [How firmly an anchor holds](#how-firmly-an-anchor-holds).
 
 Where a support enforcer or enforcer painting gets anchors, they come in place of the supports: an anchor often does the job
 better. Supports are taken out of the G-code there up to 10 mm from an anchor. What also carries an unmarked overhang

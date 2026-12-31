@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.3.1"
+# version = "0.5.0"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -99,6 +99,11 @@ _DEFAULTS = {"enabled": True,
              "replace_supports": True,  # where an enforcer or enforcer paint asks for anchors: no supports there
              "on_part": True,         # an edge with the part itself below gets an anchor from there
              "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
+             "weld_gap": -1.0,        # factor on the gaps of the dashed weld worked out from the shrinkage: -1 = as worked out, 0 = a whole weld
+             "weld_dash": -1.0,       # factor on the welded stretches between them, -1 = as worked out
+             "weld_edges": True,      # dashes on the anchors along the edges too; False = only on those between them
+             "weld_feet": True,       # dashes under the anchors that stand on the part
+             "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
              "brim_gap": 0.1}         # mm between that brim and the anchor / the part
 # The plugin's own settings page in Orca's plugin dialogs (instead of the raw JSON editor). Orca
@@ -130,7 +135,7 @@ _CONFIG_UI = """
   <span class="hint">write anti-curl anchors under the overhanging edges</span></div>
 <div class="row"><label for="min_shrink">Least shrinkage</label>
   <span><input type="number" id="min_shrink" min="0" max="5" step="0.1"><span class="unit">%</span></span>
-  <span class="hint">filaments that shrink less get no anchors: ABS set to 99.3 % shrinks 0.7 %. With 100 % in the filament preset its softening temperature decides: 85 °C and up gets anchors. 0 = any filament. For one part or place use Orca's support blockers, enforcers and support painting</span></div>
+  <span class="hint">filaments that shrink less get no anchors: ABS set to 99.3 % shrinks 0.7 %. With 100 % in the filament preset the kind of plastic decides: ABS, ASA, PC, nylon, PP, PE, PPS get anchors, PLA, PETG and TPU do not, others by their softening temperature, from 85 °C up. 0 = any filament. For one part or place use Orca's support blockers, enforcers and support painting</span></div>
 <div class="row"><label for="spacing">Anchor spacing</label>
   <span><input type="number" id="spacing" min="0" max="200" step="1"><span class="unit">mm</span></span>
   <span class="hint">an anchor at least this often between the ends of an edge; 0 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
@@ -140,6 +145,21 @@ _CONFIG_UI = """
 <div class="row"><label for="on_part">Stand on the part</label>
   <span><input type="checkbox" id="on_part"></span>
   <span class="hint">an edge with the part itself below gets an anchor from there; it leaves a scar at both ends</span></div>
+<div class="row"><label for="weld_gap">Weld gaps</label>
+  <span><input type="number" id="weld_gap" min="-1" max="5" step="0.1"></span>
+  <span class="hint">the weld comes in dashes and breaks off easier: where the shrinkage pulls hard the gaps are short, elsewhere longer, up to 3 mm. -1 = worked out by the plugin, 0 = no gaps, welded all along, any other number multiplies the gaps worked out</span></div>
+<div class="row"><label for="weld_dash">Weld length</label>
+  <span><input type="number" id="weld_dash" min="-1" max="5" step="0.1"></span>
+  <span class="hint">the welded stretches between the gaps, about 2 mm. -1 = worked out by the plugin, any other number multiplies them</span></div>
+<div class="row"><label for="weld_edges">Dashes at the edges</label>
+  <span><input type="checkbox" id="weld_edges"></span>
+  <span class="hint">off = the anchors along the edges of a surface are welded whole, only those between them come in dashes</span></div>
+<div class="row"><label for="weld_feet">Dashes at the foot</label>
+  <span><input type="checkbox" id="weld_feet"></span>
+  <span class="hint">an anchor that stands on the part, not on the bed: its foot comes in dashes too, so that it breaks off at both ends; off = the foot is welded whole</span></div>
+<div class="row"><label for="weld_interface">Interface weld width</label>
+  <span><input type="number" id="weld_interface" min="0" max="3" step="0.1"><span class="unit">mm</span></span>
+  <span class="hint">the weld is printed with the filament set as Support interface filament, wider and without gaps, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>
 <div class="row"><label for="brim_width">Anchor brim width</label>
   <span><input type="number" id="brim_width" min="0" max="30" step="0.5"><span class="unit">mm</span></span>
   <span class="hint">brim around each anchor base on the first layer; 0 = no brim</span></div>
@@ -155,10 +175,11 @@ _CONFIG_UI = """
   var $ = function (id) { return document.getElementById(id); };
   var KEYS = Object.keys(DEF), saved = {};
   function read() {
-    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked };
-    ["min_shrink", "spacing", "brim_width", "brim_gap"].forEach(function (k) {
+    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked,
+              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked };
+    ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_interface", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
-      c[k] = isFinite(v) && v >= 0 ? v : DEF[k];
+      c[k] = isFinite(v) && (v >= 0 || (v === -1 && DEF[k] === -1)) ? v : DEF[k];
     });
     return c;
   }
@@ -170,6 +191,11 @@ _CONFIG_UI = """
     $("replace_supports").disabled = $("min_shrink").disabled = ro || !$("enabled").checked;
     $("on_part").disabled = ro || !$("enabled").checked;
     $("spacing").disabled = ro || !$("enabled").checked;
+    $("weld_gap").disabled = ro || !$("enabled").checked;
+    $("weld_dash").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
+    $("weld_edges").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
+    $("weld_feet").disabled = ro || !$("enabled").checked || !$("on_part").checked || read().weld_gap === 0;
+    $("weld_interface").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
     $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
     $("save").disabled = ro || !dirty();
@@ -180,8 +206,13 @@ _CONFIG_UI = """
     $("enabled").checked = c.enabled !== false;
     $("on_part").checked = c.on_part !== false;
     $("replace_supports").checked = c.replace_supports !== false;
+    $("weld_edges").checked = c.weld_edges !== false;
+    $("weld_feet").checked = c.weld_feet !== false;
     $("min_shrink").value = c.min_shrink;
     $("spacing").value = c.spacing;
+    $("weld_gap").value = c.weld_gap;
+    $("weld_dash").value = c.weld_dash;
+    $("weld_interface").value = c.weld_interface;
     $("brim_width").value = c.brim_width;
     $("brim_gap").value = c.brim_gap;
     saved = read();
@@ -346,6 +377,9 @@ def _cfg(self):
 # part of them curls as much as one of ABS, 100 mm (OrcaSlicer MaterialType.cpp, thermal length: PLA 200,
 # PC 40, TPU 1000). Its table gives 200 to plastics it has no figure for: those keep 10 mm.
 SPACING_MIN = 5.0
+# %, the low end of what is given for moulded parts (fictiv.com, typical shrinkage values); not known: as ABS
+SHRINKS = {"ABS": 0.7, "ASA": 0.6, "PC": 0.6, "PA": 1.0, "PA-CF": 0.4, "PET-CF": 0.4, "PETG": 0.4, "PLA": 0.3, "TPU": 0.5,
+           "PP": 1.0, "PE": 1.5, "POM": 1.8, "PPA": 1.5, "PPS": 0.6, "PEEK": 1.2, "PEKK": 1.2}
 SPACING = {"PLA": 20.0, "PLA-CF": 20.0, "PLA-AERO": 20.0, "PC": 5.0, "PC-PBT": 5.0, "PC-ABS": 8.0, "PC-CF": 8.0,
            "TPU": 100.0, "TPU-AMS": 100.0, "FLEX": 100.0, "TPS": 100.0}
 
@@ -372,13 +406,22 @@ def _wall_filaments(obj):
 
 
 SOFTENS = 85.0         # deg C
+# The softening temperature of some presets is made up (ABS 75, PCTG 185), and what crystallises as it cools (nylon, PP,
+# PE, PPS) pulls whatever it is: for these the kind of plastic decides.
+WARP = {"ABS", "ASA", "PC", "PA", "PAHT", "PP", "PE", "POM", "PPA", "PPS", "PET", "PEEK", "PEKK", "PEI"}
+CALM = {"PLA", "PETG", "PCTG", "PHA", "TPU"}
+
+
+def _kind(name):
+    """The plastic of a filament type: PA6-CF -> PA."""
+    return (re.match(r"[A-Z]+", name.strip().upper()) or [""])[0]
 
 
 def _warps(ctx, obj, cfg):
     """(does it need anchors, filament type) for the object's filaments. The shrinkage in the filament preset
     decides (100 % less filament_shrink). Nearly every stock preset leaves it at 100 %, ABS too: there the softening
     temperature does, for what builds the stress is the cooling from there down to the bed (ABS, ASA, PC and most
-    nylons 90 and up; PLA, PETG, TPU 76 and less). No filament names: a new one is judged the same way."""
+    nylons 90 and up; PLA, PETG, TPU 76 and less), save for the plastics of WARP and CALM."""
     try:
         least = float(cfg.get("min_shrink", _DEFAULTS["min_shrink"]))
     except (TypeError, ValueError):
@@ -398,12 +441,46 @@ def _warps(ctx, obj, cfg):
             s = 0.0
         if abs(s) > 1e-6:
             return s >= least - 1e-6
+        kind = _kind(types[i]) if i < len(types) else ""
+        if kind in WARP or kind in CALM:
+            return kind in WARP
         try:
             return float(soft[i]) >= SOFTENS
         except (IndexError, ValueError):
             return True
     used = [i - 1 for i in sorted(_wall_filaments(obj)) if 0 < i <= n] or list(range(n))
     return any(one(i) for i in used), "+".join(dict.fromkeys(types[i].upper() for i in used if i < len(types)))
+
+
+def _weld(cfg):
+    """(factor on the gaps, factor on the welds) of the dashed weld, None = welded all along."""
+    def one(k):
+        try:
+            v = float(cfg.get(k, -1))
+        except (TypeError, ValueError):
+            v = -1.0
+        return 1.0 if v < 0 else v
+    gap = one("weld_gap")
+    return (gap, one("weld_dash") or 1.0) if gap > 0 else None
+
+
+def _shrinks(ctx, obj):
+    """%, how much the object's filaments shrink: the preset's setting, or the usual figure where it is left at 100 %."""
+    types, shrink = _per_filament(ctx, "filament_type"), _per_filament(ctx, "filament_shrink")
+
+    def one(i):
+        try:
+            s = 100.0 - float(shrink[i].rstrip("%"))
+        except (IndexError, ValueError):
+            s = 0.0
+        if s > 0.05:
+            return s
+        name = types[i].strip().upper() if i < len(types) else ""
+        # fibres take half of it and more (PEEK 1.2 %, with glass 0.4)
+        return SHRINKS.get(name) or SHRINKS.get(_kind(name), 0.7) * (0.5 if re.search(r"-?[CG]F\d*$", name) else 1.0)
+    n = max(len(types), len(shrink))
+    used = [i - 1 for i in _wall_filaments(obj) if 0 < i <= n] or list(range(n))
+    return min(max(map(one, used), default=0.7), 2.0)
 
 
 def _spacing(ctx, obj, cfg):
@@ -720,7 +797,8 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         key = (warps, gap, stand, swap, no.key(), ask.key())
         if it["key"] == key:
             return "nothing changed"
-        it.update(key=key, body=None, lines=[], bodies=None, anchors=0, too_many=0, why="", instead=None)
+        it.update(key=key, body=None, lines=[], bodies=None, anchors=0, too_many=0, why="", instead=None,
+                  spacing=gap, shrink=_shrinks(ctx, obj))
         if not warps and not ask:
             it["why"] = f"{plastic or 'this filament'} hardly shrinks"
             return it["why"]
@@ -758,9 +836,9 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             it["why"] = "no edge that curls in the support enforcers"
         if swap and body is not None:
             it["instead"] = dict(lines=[q for q in lines if not warps or ask.has(q)], zone=ask, reach=min(gap, 10.0))
-        it.update(body=body, lines=lines, bodies=bodies, anchors=len(lines), too_many=info.get("too_many", 0))
+        it.update(body=body, lines=lines, bodies=bodies, mid=info.get("mid", ()), feet=info.get("feet"), anchors=len(lines), too_many=info.get("too_many", 0))
         return (f"seams {info['seams']}, intermediate {info['lines']}, lowest lines {info.get('keels', 0)}, "
-                f"lower than 1 mm {info.get('low', 0)}, on small shelves {info.get('small', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, "
+                f"lower than 1 mm {info.get('low', 0)}, on small shelves {info.get('small', 0)}, over the part {info.get('closed', 0)}, standing on the part {info.get('stood', 0)}, tall and slim with no room for fins {info.get('limp', 0)}, "
                 f"blocked {left + info.get('held', 0) if no and warps else left}, {'all edges' if warps else 'enforced only'}, {'in place of supports, ' if it['instead'] else ''}spacing {gap:g} mm{f' ({plastic})' if plastic else ''}, grid {info['grid']} mm")
 
     def _again(self, ctx, cfg, zones):
@@ -847,7 +925,9 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         note(0.0, "writing the anchors")
         msg = []
         out, st = G.anchor_gcode(text.splitlines(), items, log=msg.append,
-                                 brim=(cfg["brim_width"], cfg["brim_gap"]), progress=note)
+                                 brim=(cfg["brim_width"], cfg["brim_gap"]), progress=note,
+                                 dash=_weld(cfg), dash_edges=bool(cfg["weld_edges"]), dash_feet=bool(cfg["weld_feet"]),
+                                 interface=cfg["weld_interface"])
         if st.get("blocks"):
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
                 f.write("\n".join(out) + "\n")

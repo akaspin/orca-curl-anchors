@@ -2,8 +2,8 @@
 """Lowest lines of smooth undersides ("keels"): a lying cylinder, a capsule, a ball, a round-bellied
 beam. They start in the air like any overhang, but have no edge for seam_lines to run a seam along.
 
-The underside seen from the bed is a height field (the lowest surface over every point of the bed, so
-ceilings of holes and ledges over other ledges are not in it). In a window around every cell a quadric is
+The underside seen from the bed is a height field (the lowest surface over every point of the bed); undersides
+behind it, over a ledge or over the foot of the part, get a field of their own. In a window around every cell a quadric is
 fitted to it; a keel runs where the underside rises to both sides across the line and the line itself
 lies within `max_tilt` of the horizontal, as the near-horizontal ledges of seam_lines. Windows of several
 sizes: a facet of a coarse cylinder is flat in a small one. A ball has a lowest point instead of a line:
@@ -14,12 +14,13 @@ WINDOWS = (1.5, 3.0, 6.0)   # radius of the fit, mm
 RISE = 0.1                  # the underside has to rise by half a layer from the keel to the rim of the window
 
 
-def height_field(mesh, c):
-    """Lowest surface over each cell: (heights (nan: nothing), its triangle, origin of the cell centres)."""
+def height_field(mesh, c, faces=None, count=None):
+    """Lowest surface over each cell: (heights (nan: nothing), its triangle, origin of the cell centres).
+    faces: only these. count: filled with the cells under every face, seen or not."""
     lo = mesh.bounds[0][:2] + c / 2; n = np.maximum(np.ceil((mesh.bounds[1][:2] - mesh.bounds[0][:2]) / c).astype(int), 1)
     Z = np.full(n, np.inf); F = np.full(n, -1)
     N = mesh.face_normals; T = mesh.triangles
-    for k in np.nonzero(N[:, 2] < -1e-3)[0]:
+    for k in np.nonzero(N[:, 2] < -1e-3)[0] if faces is None else faces:
         t = T[k]; q = (t[:, :2] - lo) / c
         i0, j0 = np.maximum(np.ceil(q.min(0) - 1e-6).astype(int), 0); i1, j1 = np.minimum(np.floor(q.max(0) + 1e-6).astype(int), n - 1)
         if i0 > i1 or j0 > j1:
@@ -31,6 +32,8 @@ def height_field(mesh, c):
             inside = inside & (e[0] * (y - q[a, 1]) - e[1] * (x - q[a, 0]) <= 1e-6 * (1 + np.abs(e).sum()))
         z = t[0, 2] - (N[k, 0] * (x * c + lo[0] - t[0, 0]) + N[k, 1] * (y * c + lo[1] - t[0, 1])) / N[k, 2]
         z = np.clip(z, t[:, 2].min(), t[:, 2].max())
+        if count is not None:
+            count[k] = inside.sum()
         Zs, Fs = Z[i0:i1 + 1, j0:j1 + 1], F[i0:i1 + 1, j0:j1 + 1]
         m = inside & (z < Zs); Zs[m] = np.broadcast_to(z, Zs.shape)[m]; Fs[m] = k
     Z[~np.isfinite(Z)] = np.nan
@@ -71,19 +74,37 @@ def _fit(Z, m, c, r):
     return q, share
 
 
-def keels(mesh, lines=(), min_h=1.0, max_tilt=30.0, cell=0.4, near=2.5):
+def keels(mesh, lines=(), min_h=1.0, max_tilt=30.0, cell=0.4, near=2.5, deep=8):
     """Keels of the part (bed at z=0) as [dict(kind="keel", pts=...)]; what already runs along one of
     `lines` (within `near` mm on most of its length) is left out."""
-    from scipy.spatial import cKDTree
-    span = float((mesh.bounds[1] - mesh.bounds[0])[:2].max()); c = max(cell, span / 700)
-    Z, F, lo = height_field(mesh, c)
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    span = float((mesh.bounds[1] - mesh.bounds[0])[:2].max()); c = max(cell, span / 700); n = len(mesh.faces)
+    down = mesh.face_normals[:, 2] < -1e-3; high = mesh.triangles[:, :, 2].max(1) > min_h
+    A = np.asarray(mesh.face_adjacency); A = A[down[A[:, 0]] & down[A[:, 1]]]
+    lab = connected_components(coo_matrix((np.ones(len(A)), (A[:, 0], A[:, 1])), shape=(n, n)), directed=False)[1]
+    faces = np.nonzero(down)[0]; lines = list(lines); out = []
+    for _ in range(deep):
+        count = np.zeros(n, int); field = height_field(mesh, c, faces, count)
+        got = _keels(mesh, field, c, lines, min_h, max_tilt, near); out += got; lines += [q["pts"] for q in got]
+        # undersides partly or wholly behind another one
+        hid = np.bincount(lab, count - np.bincount(field[1][field[1] >= 0], minlength=n)); use = np.zeros(n, bool); use[faces] = True
+        again = np.nonzero(use & (hid * c * c >= 1.0)[lab] & (np.bincount(lab, high)[lab] > 0))[0]
+        if not len(again) or len(again) == len(faces):
+            break
+        faces = again
+    return out
+
+
+def _keels(mesh, field, c, lines, min_h, max_tilt, near):
+    from scipy.ndimage import uniform_filter
+    Z, F, lo = field
     N = mesh.face_normals
     ok = np.isfinite(Z) & (F >= 0); ok[ok] &= (N[F[ok], 2] < -np.cos(np.radians(50.0))) & (Z[ok] > min_h)
     if not ok.any():
         return []
     lab = _surfaces(Z, ok, c); out = []; seen = np.zeros((0, 2)); slope = np.tan(np.radians(max_tilt))
-    dense = [_dense(np.asarray(q, float), 0.5) for q in lines if len(q) > 1]
-    old = cKDTree(np.vstack(dense)) if dense else None
+    held = _along(lines, near)
     size = np.bincount(lab[ok])
 
     def on(xy, ij):
@@ -121,7 +142,7 @@ def keels(mesh, lines=(), min_h=1.0, max_tilt=30.0, cell=0.4, near=2.5):
                 nonlocal seen
                 xyz = np.array([on(p, (i0 + int(round((p[0] - org[0]) / c)), j0 + int(round((p[1] - org[1]) / c)))) for p in path])
                 seen = np.vstack([seen, _dense(xyz, c)[:, :2]]); L = np.linalg.norm(np.diff(xyz, axis=0), axis=1).sum()
-                if L < 2.9 or (old is not None and (old.query(_dense(xyz, 0.5))[0] < near).mean() > 0.6):
+                if L < 2.9 or held(xyz) > 0.6:
                     return
                 out.append(dict(kind="keel", pts=np.round(xyz, 3).tolist(), window=r))
 
@@ -146,6 +167,10 @@ def keels(mesh, lines=(), min_h=1.0, max_tilt=30.0, cell=0.4, near=2.5):
                 return path, False
 
             free = max(r * 0.75, 2 * c)
+            # on a cone or a bowl every generator is such a line: a keel is one with none beside it
+            mark = np.zeros(m.shape); mark[m] = line & (np.abs(t) <= 0.75 * c); w = 2 * int(np.ceil(2.0 / c)) + 1
+            crowd = uniform_filter(mark, w, mode="constant") / np.maximum(uniform_filter(m.astype(float), w, mode="constant"), 1e-9)
+            line &= crowd[m] < 0.6
             for i in np.nonzero(line & (np.abs(t) <= 0.75 * c))[0][np.argsort(np.abs(t[line & (np.abs(t) <= 0.75 * c)]))]:
                 start = P[i] + t[i] * e1[i]
                 if cell_of(start) < 0 or (len(seen) and np.hypot(*(seen - start).T).min() < free):
@@ -186,8 +211,7 @@ def rims(mesh, lines=(), min_h=1.0, near=2.5, sharp=15.0, wide=2.5):
     ins = np.where(flat[A[one, 0]], A[one, 0], A[one, 1]); outs = np.where(flat[A[one, 0]], A[one, 1], A[one, 0])
     E = m.face_adjacency_edges[one]
     soft = (N[outs, 2] < -0.1) & (m.face_adjacency_angles[one] < np.radians(sharp)) & m.face_adjacency_convex[one]
-    dense = [_dense(np.asarray(q, float), 0.5) for q in lines if len(q) > 1]
-    old = cKDTree(np.vstack(dense)) if dense else None
+    held = _along(lines, near)
     out = []
     for k in np.unique(lab[ins[soft]]):
         face = unary_union([Polygon(t[:, :2]).buffer(1e-4) for t in T[lab == k]])
@@ -197,10 +221,26 @@ def rims(mesh, lines=(), min_h=1.0, near=2.5, sharp=15.0, wide=2.5):
             q = np.asarray(q, float)
             if len(q) < 2 or np.linalg.norm(np.diff(q, axis=0), axis=1).sum() < 2.9:
                 continue
-            if old is not None and (old.query(_dense(q, 0.5))[0] < near).mean() > 0.6:
+            if held(q) > 0.6:
                 continue
             out.append(dict(kind="rim", pts=np.round(q, 3).tolist()))
     return out
+
+
+def _along(lines, near):
+    """share(q): how much of the line q has one of `lines` within `near` mm that runs the way q does; one that only
+    crosses it holds a point of it."""
+    from scipy.spatial import cKDTree
+    way = lambda d: (lambda t: t / np.maximum(np.linalg.norm(t, axis=1), 1e-9)[:, None])(np.gradient(d, axis=0))
+    ds = [_dense(np.asarray(q, float), 0.5) for q in lines if len(q) > 1]
+    if not ds:
+        return lambda q: 0.0
+    T = np.vstack([way(d) for d in ds]); tree = cKDTree(np.vstack(ds))
+
+    def share(q):
+        d = _dense(np.asarray(q, float), 0.5); t = way(d)
+        return float(np.mean([bool(len(i)) and np.abs(T[i] @ u).max() > 0.7 for i, u in zip(tree.query_ball_point(d, near), t)]))
+    return share
 
 
 def _dense(q, step):

@@ -18,24 +18,48 @@ others `;TYPE:`); the anchors are tagged `Anchor` in the file's own one.
 import sys, re, io, zipfile, hashlib, argparse, warnings, collections
 warnings.filterwarnings("ignore")
 import numpy as np
+import shapely
 import trimesh
 from shapely.geometry import Polygon, MultiPolygon, LineString, Point
-from shapely.ops import unary_union
+from shapely.ops import linemerge, unary_union
 
-LW = 0.42; H = 0.2; WELD = 0.15; RETRACT = 0.4; HOP = 0.4
+LW = 0.42; H = 0.2; WELD = 0.15; GAP = 0.25; APART = 1.2; GAP_MAX = 3.0; DASH = 2.0; EDGE = 2.2; HOLDS = 20.0; RETRACT = 0.4; HOP = 0.4
 CUT_GAP = 0.1       # mm between the anchor and a support line that was cut
 BLOCK_VOL = 1.0     # mm3 of an anchor inside another object that leaves the anchor out
 F_PRINT = 2400; F_FIRST = 1800; F_TRAVEL = 30000; F_Z = 3000; F_RETRACT = 1800
 
 
+def _whole(loops):
+    """The section from its closed outlines, one that touches or crosses itself mended: a loop within a loop is a hole."""
+    from shapely import make_valid
+    g = Polygon()
+    for q in loops:
+        if len(q) > 2:
+            g = g.symmetric_difference(unary_union(polys(make_valid(Polygon(np.asarray(q)[:, :2]))) or [Polygon()]))
+    return unary_union(polys(g)) if polys(g) else None
+
+
 def sections(mesh, zs):
+    """trimesh loses an outline that touches itself, or leaves it open, now and then: a layer goes missing and all of the
+    anchor above it with it. So every section is checked against manifold's, by area, and taken from there if it is off."""
+    import manifold3d as m3
     out = []
-    secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=list(zs))
-    for s in secs:
-        if s is None:
-            out.append(None); continue
-        polys = [Polygon(p.exterior.coords, [h.coords for h in p.interiors]) for p in s.polygons_full]
-        g = unary_union(polys).buffer(0) if polys else None
+    zs = list(zs); secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=zs)
+    solid = m3.Manifold(m3.Mesh(vert_properties=np.asarray(mesh.vertices, np.float32), tri_verts=np.asarray(mesh.faces, np.uint32)))
+    whole = solid.status() == m3.Error.NoError and not solid.is_empty()
+    for z, s in zip(zs, secs):
+        g = None
+        if s is not None:
+            polys_ = [Polygon(p.exterior.coords, [h.coords for h in p.interiors]) for p in s.polygons_full]
+            g = unary_union(polys_).buffer(0) if polys_ else None
+        if whole:
+            c = solid.slice(float(z)); a = c.area()
+            # at the height of a level face the two may take either side of it: only an outline trimesh has trouble with counts
+            if abs(a - (0.0 if g is None else g.area)) > 0.02 * a + 0.05 and (
+                    s is not None or min(solid.slice(float(z) + d).area() for d in (-0.02, 0.02)) > 0.5 * a):
+                g = _whole(c.to_polygons())
+        elif s is not None and any(p is None for p in s.polygons_closed):
+            g = _whole(s.discrete)
         out.append(g if g is not None and not g.is_empty else None)
     return out
 
@@ -110,6 +134,19 @@ def paths_for(sec, first, region=None, free=None):
     return out
 
 
+def solid_paths(sec, region=None, free=None):
+    """Toolpaths that fill a section: loops, then strokes along what is left between them."""
+    out = []
+    for p in polys(sec):
+        got = paths_for(p, False, region, free)
+        rest = p.difference(unary_union([LineString(q).buffer(LW / 2 + 0.01, 4) for q in got])) if got else Polygon()
+        for q in polys(rest.buffer(-0.1).buffer(0.1)):
+            if q.area >= LW * LW / 2:
+                got = got + (solid_paths(q, region, free) if q.buffer(-LW * 0.45, join_style=2).length > 1 else [np.array(t) for t in _strokes(q)])
+        out += got
+    return out
+
+
 def _tails(p, inner, region=None):
     """Strokes for the stretches of a section too narrow for its loop (a curtain under a steep wall thins out between
     its thick places): left out, they tear the anchor apart and what is above them hangs in the air."""
@@ -124,6 +161,20 @@ def _along(q, region=None):
     """Strokes along a thin piece q, their centres inside the region up to half a line beside it."""
     near = q if region is None else q.buffer(LW / 2).intersection(region)
     return [t for g in polys(near) if g.area > 1e-3 for t in _strokes(g)]
+
+
+def ordered(paths):
+    """The pieces one after another along the line they were cut from, each from its nearer end."""
+    left = list(paths); out = [left.pop(0)] if left else []
+    if out and len(left):                # from an end of the row, not from its middle
+        ends = np.array([p for q in paths for p in (q[0], q[-1])]); far = ends[np.linalg.norm(ends - ends.mean(0), axis=1).argmax()]
+        left = list(paths); k = min(range(len(left)), key=lambda i: min(np.linalg.norm(left[i][0] - far), np.linalg.norm(left[i][-1] - far)))
+        q = left.pop(k); out = [q if np.linalg.norm(q[0] - far) <= np.linalg.norm(q[-1] - far) else q[::-1]]
+    while left:
+        e = out[-1][-1]
+        k = min(range(len(left)), key=lambda i: min(np.linalg.norm(left[i][0] - e), np.linalg.norm(left[i][-1] - e)))
+        q = left.pop(k); out.append(q if np.linalg.norm(q[0] - e) <= np.linalg.norm(q[-1] - e) else q[::-1])
+    return out
 
 
 def held(paths, base):
@@ -142,6 +193,88 @@ def held(paths, base):
 
 
 
+def _no_crumbs(paths, below, ahead):
+    """Without the dabs of weld past the tip of an anchor: they lie on the part only, and no anchor goes on up from them."""
+    if not paths:
+        return paths
+    beads = [LineString(q).buffer(LW / 2, 4) for q in paths]; out = []
+    for c in polys(unary_union(beads)):
+        if (below is None or c.intersection(below).area < 0.1 * c.area) and not (len(ahead) > 3 and all(q is not None and q.intersects(c) for q in ahead)):
+            continue
+        out += [k for k, b in enumerate(beads) if b.representative_point().within(c.buffer(1e-6)) or b.intersection(c).area > 0.5 * b.area]
+    return [paths[k] for k in sorted(set(out))]
+
+
+def rounded(A, P, steps=(0.5, 1.0, 1.5, 2.0), depth=0.6, clear=0.35):
+    """The sections with the inner corners rounded, where anchors meet each other: the nozzle runs through them without
+    braking to a corner, as in tree supports. As wide a radius as the gap between the anchors takes, so a gap ends in a
+    half circle and stays open. Under the part the radius goes down to none (`depth` mm per step): no more of the anchor
+    touches the part, and each layer lies on the one below."""
+    zs = sorted(z for z, s in A.items() if s is not None); zp = np.array(sorted(z for z, q in P.items() if q is not None and not q.is_empty))
+    slim = {z: P[z].simplify(0.05) for z in zp}; out = dict(A)
+    for z in zs:
+        s = A[z]; base = s.simplify(0.02); each = polys(base); got = []; near = None; lo = z - 0.21
+        for k, r in enumerate(steps):
+            hi = z + depth * (k + 1); more = [slim[q] for q in zp[(zp > lo) & (zp <= hi + 1e-6)]]; lo = hi
+            if more:
+                near = unary_union(more + ([near] if near is not None else []))
+            add = base.buffer(r, 16).buffer(-r, 16).difference(base.buffer(0.005))
+            if near is not None and not add.is_empty:
+                add = add.difference(near.buffer(clear))
+            for q in polys(add):                # a corner, or a slit too thin to print around; not a gap filled up, not a bridge between two pieces
+                if q.area > 0.005 and sum(q.distance(e) < 0.02 for e in each) == 1 and (q.buffer(-0.2).is_empty or q.buffer(-0.3 * r).is_empty):
+                    got.append(q)
+        if got:
+            g = unary_union([s] + [q.buffer(0.04) for q in got]).buffer(0.2).buffer(-0.4).buffer(0.2).union(s)
+            out[z] = g if P.get(z) is None else g.difference(P[z].difference(s))
+    return out
+
+
+def props(A, P, out_in, lines=()):
+    """{z: walls inside the anchors under whatever would start on nothing}. Wide bodies run together into a hollow box;
+    where they part higher up, their walls hang over it. From the top down: each stretch with nothing below it goes on
+    straight down until it meets a wall, the part or the bed. The same for the lines the anchors are welded along: where one
+    runs through the inside of anchors grown together, there is a wall under it."""
+    zs = sorted(z for z, s in A.items() if s is not None); got = {}; hang = above = None; must = LineString(); along = unary_union([LineString(np.asarray(q)[:, :2]).buffer(0.5) for q in lines]) if len(lines) else Polygon(); low_z = dict(zip(zs[1:], zs[:-1]))
+    for z in reversed(zs):
+        sec = A[z] if P.get(z) is None else A[z].difference(P[z])
+        own = [LineString(q) for q in clip(paths_for(sec.intersection(out_in.buffer(LW / 2)), False, out_in), out_in)]
+        own = unary_union(own) if own else LineString()
+        if above is not None:
+            low = [own.buffer(LW * 0.95)] + ([P[z].buffer(LW / 2)] if P.get(z) is not None else [])
+            left = above.difference(unary_union(low)).intersection(sec.buffer(0.01))
+            hang = [np.array(q.coords) for q in getattr(left, "geoms", [left]) if isinstance(q, LineString)
+                    and (q.length >= 4.0 or q.length >= 0.5 and q.intersection(along).length > 0.6 * q.length)]    # others that short grow in from their ends
+            if hang:
+                got[z] = [np.array(LineString(q).simplify(0.02).coords) for q in hang]
+                own = unary_union([own] + [LineString(q) for q in hang])
+        must = unary_union([must] + [_between(q, low_z.get(z, 0.0), z) for q in lines])
+        if not must.is_empty:
+            low = unary_union([own.buffer(LW * 0.95)] + ([P[z].buffer(LW / 2)] if P.get(z) is not None else []))
+            left = must.difference(low).intersection(sec.buffer(-LW / 2))
+            under = [np.array(q.coords) for q in getattr(left, "geoms", [left]) if isinstance(q, LineString) and q.length >= 0.3]
+            must = unary_union([LineString(q) for q in under]) if under else LineString()
+            if under:
+                must = linemerge(must) if must.geom_type == "MultiLineString" else must
+                got.setdefault(z, []).extend(np.array(q.coords) for q in getattr(must, "geoms", [must]))
+        above = own
+    return got
+
+
+def _between(q, lo, hi):
+    """The stretch of a 3D line between two heights, seen from above."""
+    q = np.asarray(q, float); out = []
+    for a, b in zip(q[:-1], q[1:]):
+        d = b[2] - a[2]
+        t = (0.0, 1.0) if abs(d) < 1e-9 else sorted(((lo - a[2]) / d, (hi - a[2]) / d))
+        if abs(d) < 1e-9 and not lo < a[2] <= hi:
+            continue
+        u, v = max(t[0], 0.0), min(t[1], 1.0)
+        if v > u:
+            out.append(LineString([(a + (b - a) * u)[:2], (a + (b - a) * v)[:2]]))
+    return unary_union(out) if out else LineString()
+
+
 def clip(paths, region):
     """Keep only the parts of the polylines whose bead centre lies inside region."""
     out = []
@@ -152,17 +285,182 @@ def clip(paths, region):
                 out.append(np.array(q.coords))
     return out
 
-def contacts(lines, z, h=H):
-    """Points of the anchor lines that this layer (top z) prints against: the line crossing the
-    layer band, or a line lying in it (horizontal edge: its layer just under it)."""
-    out = []
+def pull(d, t, pitch=5.0, shrink=0.7, edge=False):
+    """MPa an anchor's weld takes d mm in from the end of its line, under t mm of part, the next anchor pitch mm away:
+    fit to the layer by layer shrinkage model (weld_dash_sim.py, memory/design/weld-dash.md). The very end takes more,
+    dashes() welds it whole. edge: at a corner or an edge of the part, sharp or rounded, a corner lifts EDGE times as much
+    as the middle of a side (memory/design/curl-detection.md)."""
+    t = np.clip(t, 0.6, 8.0)
+    return 6.7 * np.sqrt(t) * np.exp(-np.maximum(0.0, np.asarray(d) - 3.0) / (4.6 * t ** 0.45)) \
+        * np.clip(pitch / 5.0, 0.6, 2.0) ** 0.35 * max(shrink, 0.0) / 0.7 * (EDGE if edge else 1.0)
+
+
+def dashes(s, layer, thick, pitch=5.0, shrink=0.7, gap=1.0, length=1.0, edge=False, held=(False, False)):
+    """Welded stretches [(from, to)] along an anchor line. s: places along it (mm, ascending), layer: the layer that
+    carries each (int), thick: mm of part above each. An even row from the middle of the line to its ends, which are
+    welded 2 to 3 mm: they carry the most, whole line or not. Counted in layers: 1 welded and 2 left out where it pulls least, then 1 and 1, 2 and 1, 3 and
+    1 where it pulls most: in the model that lifts no more than a whole line does, at any thickness. Only what lies in one layer for more than GAP_MAX (a level edge) is cut along the layer, GAP_MAX left out at most.
+    held: whether the part itself holds the line's start and end (the root of a shelf): the pull grows from there to the
+    free end, so the row goes from the free end in and thins out to the root, which gets no weld of its own. gap, length: factors on both; gap 0 = welded all along."""
+    s = np.asarray(s, float); L = s[-1]
+    if gap <= 0 or L <= 0:
+        return [(0.0, L)]
+    cut = np.r_[0, np.flatnonzero(np.diff(layer)) + 1, len(s)]
+    atoms = []                                  # what is welded or left out as one: a layer's piece, or a bit of a level edge
+    for a, b in zip(cut[:-1], cut[1:]):
+        lo = 0.0 if a == 0 else (s[a - 1] + s[a]) / 2
+        hi = L if b == len(s) else (s[b - 1] + s[b]) / 2
+        n = 1 if hi - lo <= GAP_MAX + 1e-6 else int(np.ceil((hi - lo) / 0.1))
+        e = np.linspace(lo, hi, n + 1); atoms += [(p, r, n == 1) for p, r in zip(e[:-1], e[1:])]
+    A = np.array(atoms)[:, :2]; layerwise = np.array([a[2] for a in atoms]); mid = A.mean(axis=1); size = A[:, 1] - A[:, 0]
+    t = np.interp(mid, s, thick)
+    d = mid if held[1] and not held[0] else L - mid if held[0] and not held[1] else np.minimum(mid, L - mid)
+    share = pull(d, t, pitch, shrink, edge) / HOLDS
+    row = np.searchsorted((0.42, 0.6, 0.72), share)                             # which of the rhythms
+    length = max(length, 0.1)
+    end = lambda k: 0.0 if held[k] and not held[k + 1] else max(DASH * length, 0.5 * min(float(t[k]), 6.0) * min(1.0, shrink / 0.7))
+    on = (A[:, 0] < end(0) - 0.05) | (A[:, 1] > L - end(-1) + 0.05)
+    free = np.flatnonzero(~on)
+    if not len(free):
+        return [(0.0, L)]
+
+    def weld(k):                                # (in layers, in mm)
+        return max(1, int(round((1, 1, 2, 3)[row[k]] * length))), DASH * length * (1.5 if row[k] == 3 else 1.0)
+
+    def skip(k):
+        w = weld(k)[1]
+        return max(1, int(round((2, 1, 1, 1)[row[k]] * gap))), float(np.clip(gap * w * (1 / np.clip(share[k], 0.33, 0.75) - 1), 0.8, GAP_MAX))
+
+    def take(k, step, much):
+        """The pieces of one weld or one gap, from k on."""
+        n, mm = much; got = []; w = 0.0
+        while free[0] <= k <= free[-1]:
+            if got and (len(got) >= n or w + size[k] > max(GAP_MAX, mm) + 0.01 if layerwise[k] else w >= mm - 0.05):
+                break
+            got.append(k); w += size[k]; k += step
+        return got, k
+    if held[0] != held[1]:                      # from the dense free end in to the root, thinner all the way
+        starts = ((free[-1], -1),) if held[0] else ((free[0], 1),)
+    else:                                       # the weld in the middle, then out to both ends
+        c = int(np.argmin(np.abs(mid - (A[free[0], 0] + A[free[-1], 1]) / 2))); n, mm = weld(c)
+        b = c
+        while (b - c + 1 < n) if layerwise[c] else (b < free[-1] and A[b, 1] - mid[c] < mm / 2):
+            if b >= free[-1]:
+                break
+            b += 1
+        a = c
+        while not layerwise[c] and a > free[0] and mid[c] - A[a, 0] < mm / 2:
+            a -= 1
+        on[a:b + 1] = True
+        starts = ((a - 1, -1), (b + 1, 1))
+    for k, step in starts:
+        while free[0] <= k <= free[-1]:
+            off, k = take(k, step, skip(k))
+            if not free[0] <= k <= free[-1]:    # up to the welded end
+                if not layerwise[off[-1]] and size[off].sum() < 0.5:                # too short to be one
+                    on[off] = True
+                break
+            w, k = take(k, step, weld(k)); on[w] = True
+    x = np.flatnonzero(np.diff(np.r_[False, on, False].astype(int)))
+    return [(float(A[i, 0]), float(A[j - 1, 1])) for i, j in zip(x[::2], x[1::2])]
+
+
+def welds_of(lines, tops, P, spacing=10.0, shrink=0.7, gap=1.0, length=1.0, mid=None, edges=True, feet=None):
+    """dashes() for every anchor line of an object: tops = its layers (top z), P = the part's section on each.
+    mid: the bytes of the lines between edges and corners, None = all of them; edges=False: the others are welded whole.
+    feet: {bytes of a line: where it stands on the part, [(x, y, height, normal z)]}: returns (welds, what is left out
+    under the feet: [(lowest, highest z of the layers it takes, polygon the anchor keeps off the part in)]) instead. A
+    foot takes the pull its weld above takes; it is dashed even where the weld above is whole."""
+    from scipy.spatial import cKDTree
+    tops = np.asarray(sorted(tops)); tab = []
     for Q in lines:
+        l = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+        s = np.linspace(0, l[-1], max(2, int(l[-1] / 0.02) + 2))
+        tab.append((s, np.column_stack([np.interp(s, l, Q[:, k]) for k in range(3)])))
+    every = [(s[::50], X[::50]) for s, X in tab]
+    own = np.concatenate([np.full(len(s), n) for n, (s, _) in enumerate(every)]) if every else np.zeros(0)
+    pts = np.concatenate([X for _, X in every]) if every else np.zeros((0, 3))
+    deep = np.zeros(len(pts)); go = np.ones(len(pts), bool); at = shapely.points(pts[:, :2]) if len(pts) else None
+    if len(pts):                                 # how much of the part lies on each place, up to the first layer without it
+        for z in tops:
+            on = np.flatnonzero(go & (z > pts[:, 2] + 0.1) & (z <= pts[:, 2] + 8.3))
+            if not len(on):
+                continue
+            g = P.get(z)
+            hit = shapely.dwithin(at[on], g, 0.6) if g is not None and not g.is_empty else np.zeros(len(on), bool)
+            deep[on[hit]] = z - pts[on[hit], 2]; go[on[~hit]] = False
+    def rooted(X, step):
+        """Whether the part, or the bed, is right behind this end of a line."""
+        e = X[0] if step > 0 else X[-1]
+        if e[2] < 0.6:
+            return True
+        far = X[np.argmax(np.linalg.norm(X[:, :2] - e[:2], axis=1) >= 1.0) if step > 0 else
+                len(X) - 1 - np.argmax(np.linalg.norm(X[::-1, :2] - e[:2], axis=1) >= 1.0)]
+        u = e[:2] - far[:2]; n = np.linalg.norm(u); k = np.searchsorted(tops, e[2] - 1e-6) - 1
+        g = P.get(tops[k]) if k >= 0 else None
+        return bool(n > 0.5 and g is not None and not g.is_empty and shapely.dwithin(g, Point(*(e[:2] + u / n * 0.8)), 0.3))
+    out = []; off = []
+    for n, (s, X) in enumerate(tab):
+        mine = own == n; near = spacing
+        if (~mine).any():
+            near = float(np.median(cKDTree(pts[~mine]).query(pts[mine])[0]))
+        t = np.interp(s, every[n][0], deep[mine]); edge = mid is not None and np.asarray(lines[n]).tobytes() not in mid
+        near = float(np.clip(near, 3.0, 10.0)); ends = (rooted(X, 1), rooted(X, -1))
+        out.append([(0.0, s[-1])] if edge and not edges else
+                   dashes(s, np.searchsorted(tops, X[:, 2] - 1e-6), t, near, shrink, gap, length, edge, ends))
+        F = (feet or {}).get(np.asarray(lines[n]).tobytes())
+        if F is None:
+            continue
+        lt = np.r_[0, np.cumsum(np.linalg.norm(np.diff(lines[n], axis=0), axis=1))]
+        lf = np.r_[0, np.cumsum(np.linalg.norm(np.diff(F[:, :3], axis=0), axis=1))]
+        sf = np.linspace(0, lf[-1], max(2, int(lf[-1] / 0.02) + 2)); at_ = lambda q: np.column_stack([np.interp(q, lf, F[:, k]) for k in range(4)])
+        mids_ = tops - np.diff(np.r_[0.0, tops]) / 2                                  # the first layer over the surface
+        w = dashes(sf, np.searchsorted(mids_, at_(sf)[:, 2]), np.interp(np.interp(sf, lf, lt), s, t), near, shrink, gap, length, edge, ends)
+        for (_, a), (b, _) in zip(w[:-1], w[1:]):
+            q = at_(np.linspace(a, b, max(2, int((b - a) / 0.1) + 1)))
+            rise = 0.6 * np.sqrt(max(0.0, 1 - q[:, 3].min() ** 2)) / max(q[:, 3].min(), 0.5)      # across a slope it leans on it higher up
+            if np.linalg.norm(q[-1, :2] - q[0, :2]) > 1e-3:
+                off.append((q[:, 2].min(), q[:, 2].max() + rise, LineString(q[:, :2]).buffer(APART, cap_style=2, join_style=2)))
+    return out if feet is None else (out, off)
+
+
+def contacts(lines, z, h=H, welds=None):
+    """Points of the anchor lines that this layer (top z) prints against: the line crossing the
+    layer band, or a line lying in it (horizontal edge: its layer just under it).
+    welds = the welded stretches of each line (dashes()): (welded points, zones of the gaps, where the anchor keeps off
+    the part) instead."""
+    out = []; gaps = []
+    for m, Q in enumerate(lines):
         L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
         t = np.linspace(0, L[-1], max(2, int(L[-1] / 0.1) + 2))
         P_ = np.column_stack([np.interp(t, L, Q[:, k]) for k in range(3)])
         sel = (P_[:, 2] > z - h - 1e-6) & (P_[:, 2] <= z + h + 1e-6)
-        out += [q[:2] for q in P_[sel]]
-    return np.array(out)
+        if not welds or len(welds[m]) < 2 or not sel.any():
+            out += [q[:2] for q in P_[sel]]
+            continue
+        on = np.zeros(len(t), bool)
+        for a, b in welds[m]:
+            on |= (t >= a - 1e-9) & (t <= b + 1e-9)
+        idx = np.flatnonzero(sel)
+        for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+            own = run[(P_[run, 2] > z - h / 2 - 1e-6) & (P_[run, 2] <= z + h / 2 + 1e-6)]   # what this layer carries
+            if not len(own):
+                out += [q[:2] for q in P_[run]]
+                continue
+            whole = t[own[-1]] - t[own[0]] <= GAP_MAX
+            weld = np.full(len(run), on[own[len(own) // 2]]) if whole else on[run]
+            out += [q[:2] for q in P_[run[weld]]]
+            no = own if whole and not weld[0] else own[:0] if whole else own[~on[own]]
+            for r in np.split(no, np.flatnonzero(np.diff(no) > 1) + 1) if len(no) else ():
+                i, j = (r[0], r[-1]) if whole else (max(r[0] - 1, run[0]), min(r[-1] + 1, run[-1]))
+                q = P_[i:j + 1, :2]; n = np.linalg.norm(q[-1] - q[0])
+                if n < 0.05:                                # straight up
+                    gaps.append(Point(*q[0]).buffer(LW / 2 + GAP, 12)); continue
+                e = (q[-1] - q[0]) / n * GAP                # past the end where the line leaves the layer, not into a dash
+                a = [q[:1] - e] if whole or i == run[0] else []
+                b = [q[-1:] + e] if whole or j == run[-1] else []
+                gaps.append(LineString(np.vstack(a + [q] + b)).buffer(APART, cap_style=2, join_style=2))
+    return (np.array(out), gaps) if welds else np.array(out)
 
 
 
@@ -348,6 +646,7 @@ def scan(lines, d):
       own:    label -> the layers the object itself is printed on (supports may have layers of their own)"""
     st = Machine()
     layers, occ, keys, walls, epm, tools, beads = [], [], {}, {}, {}, {}, []
+    short = {}                                 # E and length of the outer walls in pieces up to 2 mm: a round part has no other
     own = collections.defaultdict(set)
     z = None; z1 = None; feat = ""; wipe = False; stage = 0; label = None; named = None
     for i, ln in enumerate(lines):
@@ -409,10 +708,16 @@ def scan(lines, d):
             b[0] = min(b[0], ex[0]); b[1] = min(b[1], ex[1]); b[2] = max(b[2], ex[2]); b[3] = max(b[3], ex[3])
         if feat != "Outer wall":
             continue
-        L = float(np.hypot(x1 - x0, y1 - y0))
+        L = float(np.hypot(x1 - x0, y1 - y0)); k = 0 if z <= z1 + 1e-6 else 1
         if L > 2:
-            epm.setdefault(label, ([], []))[0 if z <= z1 + 1e-6 else 1].append(de / L)
+            epm.setdefault(label, ([], []))[k].append(de / L)
+        arc = L if ln[1] in "01" else float(np.linalg.norm(np.diff(q, axis=0), axis=1).sum())
+        s = short.setdefault(label, np.zeros((2, 2))); s[k] += (de, arc)
         t = tools.setdefault(label, {}); t[st.tool] = t.get(st.tool, 0.0) + L
+    for k, s in short.items():
+        a, b = epm.setdefault(k, ([], []))
+        if not a and not b:
+            a.extend(s[0, :1] / s[0, 1] if s[0, 1] > 1 else []); b.extend(s[1, :1] / s[1, 1] if s[1, 1] > 1 else [])
     med = {k: (float(np.median(a or b)) if (a or b) else None, float(np.median(b or a)) if (a or b) else None)
            for k, (a, b) in epm.items()}
     return layers, occ, keys, walls, med, tools, beads, z1, own
@@ -431,14 +736,20 @@ def block(z, paths, epm, first, st, cfg, tags, back):
     if R - st["retr"] > 1e-6:
         g.append(f"G1 E-{R - st['retr']:.5f} F{F_RETRACT}")
     f = F_FIRST if first else F_PRINT
-    for P in paths:
-        g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{cfg['travel']:g}", f"G1 Z{z:.3f} F{F_Z}",
-              f"G1 E{R:.5f} F{F_RETRACT}", *tags, f"G1 F{f}"]
+    near = cfg.get("near", 0.0)                   # from dash to dash the nozzle goes straight, without a retraction
+    hop = lambda k: not 0 < k < len(paths) or float(np.hypot(*(paths[k][0] - paths[k - 1][-1]))) > near
+    for k, P in enumerate(paths):
+        if hop(k):
+            g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{cfg['travel']:g}", f"G1 Z{z:.3f} F{F_Z}",
+                  f"G1 E{R:.5f} F{F_RETRACT}", *tags, f"G1 F{f}"]
+        else:
+            g += [f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{cfg['travel']:g}", f"G1 F{f}"]
         for a, b in zip(P[:-1], P[1:]):
             L = float(np.hypot(*(b - a)))
             if L > 1e-4:
                 g.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{L * epm:.5f}")
-        g.append(f"G1 E-{R:.5f} F{F_RETRACT}")
+        if hop(k + 1):
+            g.append(f"G1 E-{R:.5f} F{F_RETRACT}")
     g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{st['x']:.3f} Y{st['y']:.3f} F{cfg['travel']:g}", f"G1 Z{st['z']:.3f} F{F_Z}"]
     if R - st["retr"] > 1e-6:
         g.append(f"G1 E{R - st['retr']:.5f} F{F_RETRACT}")
@@ -456,7 +767,7 @@ class Cancelled(Exception):
     pass
 
 
-def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None):
+def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None, dash=None, interface=0.0, dash_edges=True, dash_feet=True):
     """Write the anchors into the G-code lines (list of str, no newlines) of a sliced plate.
 
     items: one per sliced object, dict(part, body, lines[, ref, index, name]): the part and the
@@ -468,14 +779,21 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     marker on every layer, so they print with its nozzle and filament; without markers the anchors
     of all objects go at the start of the layer. brim: (width, gap) of the anchor brim, width 0 =
     none; None = the slicer's brim_width / brim_object_gap. item["instead"] = dict(lines, zone, reach): anchor lines that
-    stand in for the slicer's supports there (support_swap.py).
+    stand in for the slicer's supports there (support_swap.py). dash: (factor on the gaps, factor on the welds):
+    the weld along the anchor lines comes in dashes worked out from the pull of the shrinkage at each place (dashes()),
+    between them the anchor ends a layer below the part; item["shrink"] = %, item["spacing"] = mm, item["mid"]: the lines
+    between edges and corners (anchor_trees.build_object), the others are welded closer, or whole with dash_edges=False.
+    item["feet"]: where anchors stand on the part (the same): dashed too, or whole with dash_feet=False.
+    interface: mm, width of the weld printed with the slicer's support interface filament (it holds less than the part's
+    own, so the weld is wider and has no dashes) on the layers where the slicer has it loaded for this object; no change
+    of filament is added. 0 = the weld is printed with the part's filament.
 
     Returns (new lines, stats dict)."""
     global LW
     from anchor_trees import outline
     from shapely.affinity import translate
-    stats = dict(objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
-                 grams=0.0, cut=0.0, cut_brim=0.0, instead=0.0)
+    stats = dict(weld=0, bare=0, bare_at=[], objects=0, instances=0, anchors=0, left_out=0, blocks=0, length=0.0, brim=0.0, filament=0.0,
+                 grams=0.0, cut=0.0, cut_brim=0.0, instead=0.0, soft=0.0)
     if any(ln.startswith("; ANCHOR_START") for ln in lines):
         log("the G-code already holds anchors: left as it is")
         return lines, stats
@@ -495,6 +813,10 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     cfg = dict(retract=_pick(_cfg_list(lines, "retraction_length"), 0, RETRACT),
                hop=max(_pick(_cfg_list(lines, "z_hop"), 0, HOP), 0.2), z_offset=_pick(_cfg_list(lines, "z_offset"), 0, 0.0),
                travel=min(_pick(_cfg_list(lines, "travel_speed"), 0, F_TRAVEL / 60) * 60, F_TRAVEL))
+    if dash and dash[0] <= 0:
+        dash = None
+    if dash:
+        cfg["near"] = GAP_MAX + 2 * LW + 1.0
     acc = (_pick(_cfg_list(lines, "outer_wall_acceleration"), 0, None),
            _pick(_cfg_list(lines, "initial_layer_acceleration"), 0, None))
     if acc[0] and acc[1]:
@@ -637,7 +959,10 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         else:
             zp, zpm, _ = own_mids(lab, it["body"].bounds[1][2])
             P, out = dict(zip(zp, sections(it["part"], zpm))), outline(it["part"])
-        geo[key] = dict(A=A, P=P, out=out, lines=lns, h=h)
+        A = rounded(A, P)
+        w = welds_of(lns, sorted(set(P)), P, it.get("spacing") or 10.0, it.get("shrink") or 0.7, *dash,
+                     mid=it.get("mid"), edges=dash_edges, feet=(it.get("feet") or {}) if dash_feet else {}) if dash else (None, [])
+        geo[key] = dict(A=A, P=P, out=out, lines=lns, h=h, welds=w[0], off=w[1], stands=any(np.asarray(q).tobytes() in (it.get("feet") or {}) for q in lns))
     inst = [(n, lab, sh) for n, lab, sh in inst if geo[(n, lab) if (n, lab) in blocked else (n, None)] is not None]
     stats["instances"] = len(inst)
     stats["anchors"] = sum(len(geo[(n, lab) if (n, lab) in blocked else (n, None)]["lines"]) for n, lab, _ in inst)
@@ -655,6 +980,15 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             main = max(tools.get(lab, {0: 1.0}).items(), key=lambda kv: kv[1])[0]
             if key not in first_occ or (first_occ[key][2]["tool"] != main and st["tool"] == main):
                 first_occ[key] = (z, i, st)
+    # where the slicer prints this object's support interface with a filament of its own: the place for the weld
+    itool = int((_cfg_list(lines, "support_interface_filament") or [0])[0] or 0) - 1
+    soft = {}
+    if interface and marked and itool >= 0:
+        for z, i, lab, st in occ:
+            main = max(tools.get(lab, {0: 1.0}).items(), key=lambda kv: kv[1])[0]
+            if st["tool"] == itool != main and z > z1 + 1e-6:
+                soft.setdefault((lab, round(z, 4)), (i, st, main))
+    flow = _cfg_list(lines, "filament_flow_ratio")
     busy = unary_union([LineString(q).buffer(LW / 2, 4) for q in beads]) if beads and bw else Polygon()
     jobs = []
     gkey = {(n, lab): ((n, lab) if (n, lab) in blocked else (n, None)) for n, lab, _ in inst}
@@ -672,15 +1006,17 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     jobs.sort(key=lambda j: (j[0], j[2]))
     blocks = {}; bands = []
     nz = len({j[1] for j in jobs}) or 1
-    seen_z = set(); under = {}                  # per instance: its anchors on the layer below
+    seen_z = set(); over = {}; bead = {}; side = {}; under = {}                  # per instance: its anchors on the layer below
     feet = []                                   # first layer: every anchor stands before any brim is laid
 
-    def write(i, z, n, lab, st, paths, nb):
+    def write(i, z, n, lab, st, paths, nb, main=None):
         lm = epm.get(lab) or epm.get(None) or next(iter(epm.values()), None)
         if lm is None or lm[0] is None:
             return False
         first = z <= z1 + 1e-6
         e = lm[0] if first else lm[1]
+        if main is not None:             # the flow was measured on the part's filament
+            e *= _pick(flow, st["tool"], 1.0) / _pick(flow, main, 1.0) * (_pick(diam, main, 1.75) / _pick(diam, st["tool"], 1.75)) ** 2
         tags = [d.tag("Anchor"), d.wtag(LW)]
         back = [t for t in (_tag_at(lines, i, d.feat), _tag_at(lines, i, d.width)) if t]
         blocks.setdefault(i, []).extend(block(z, paths, e, first, st, cfg, tags, back))
@@ -709,27 +1045,81 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         first = z <= z1 + 1e-6
         if ps is not None:
             sec = sec.difference(ps)
-        cp = contacts([q + sh for q in g["lines"]], z, g["h"][z])
+        si = soft.get((lab, round(z, 4)))
+        cp, no = contacts([q + sh for q in g["lines"]], z, g["h"][z], g["welds"]) if g["welds"] and not si else (contacts([q + sh for q in g["lines"]], z, g["h"][z]), [])
+        top = None
         if len(cp):                      # weld: disk on the line point, into the part at most WELD
-            wd = unary_union([Point(*q).buffer(LW / 2 + WELD, 24) for q in cp])
+            wd = unary_union([Point(*q).buffer(max(interface, LW) / 2 if si else LW / 2 + WELD, 24) for q in cp])
             if ps is not None:
                 wd = wd.difference(ps.buffer(-WELD, join_style=2))
-            sec = unary_union([sec, wd])
+            if si:
+                zn = min((q for q in g["P"] if q > z + 1e-6), default=None); pn = g["P"].get(zn)
+                if pn is not None:       # all of the anchor that the next layer of the part lies on
+                    wd = wd.union(sec.intersection(translate(pn, sh[0], sh[1])).buffer(-0.05).buffer(0.05))
+                sec, top = sec.difference(wd), wd.intersection(out_)
+            else:
+                sec = unary_union([sec, wd])
+        if no:                           # between the dashes nothing touches the part, from the side or from below
+            sec = sec.difference(unary_union(no))
+        zl = max((q for q in g["P"] if q < z - 1e-6), default=None); pl = g["P"].get(zl); hz = g["h"][z]; left = None
+        if g["stands"] and si and pl is not None:       # a foot on the part, in the interface filament: wider, whole
+            ft = sec.intersection(translate(pl, sh[0], sh[1])).buffer(-0.05).buffer(0.05)
+            if not ft.is_empty:
+                ft = ft.buffer(max(0.0, interface / 2 - 0.42), join_style=2)
+                ft = ft if ps is None else ft.difference(ps)
+                sec = sec.difference(ft); top = (ft if top is None else unary_union([top, ft])).intersection(out_)
+        elif g["off"]:                   # between the dashes of a foot: nothing on the part below nor against its side
+            zone = [q for lo, hi, q in g["off"] if z - hz / 2 > lo - 1e-6 and z - 1.5 * hz <= hi + 1e-6]
+            solid_ = [q for q in (pl, None if ps is None else translate(ps, -sh[0], -sh[1]).buffer(GAP)) if q is not None]
+            if zone and solid_:
+                left = sec.intersection(translate(unary_union(zone).intersection(unary_union(solid_)), sh[0], sh[1]))
+                sec = sec.difference(left)
         sec = sec.intersection(out_)     # nothing past the part seen from above (user, 2026-12-06)
         free = out_in if ps is None else out_in.difference(ps.buffer(LW / 2 - WELD, 4))
         paths = clip(paths_for(sec, first, out_in, free), out_in)
-        if not first:                    # what starts on nothing is not printed: a weld ahead of its anchor, a
-            zl = max((q for q in g["P"] if q < z - 1e-6), default=None)      # ring inside a hollow one
-            pl = g["P"].get(zl)
+        if not first and not g["stands"]:
+            if "props" not in g:
+                g["props"] = props(g["A"], g["P"], g["out"].buffer(-LW / 2 + 0.01, join_style=2), g["lines"])
+            paths += clip([q + sh[:2] for q in g["props"].get(z, ())], sec.buffer(0.01))
+        if not first:                    # what starts on nothing is not printed: a weld ahead of its anchor, a ring inside a hollow one
             base = [q for q in (under.get((n, lab)), translate(pl, sh[0], sh[1]) if pl is not None else None) if q is not None]
+            if over.get((n, lab)) is not None:       # from dash to dash of a foot
+                base.append(over[(n, lab)])
             base = unary_union(base).buffer(LW / 2) if base else Polygon()
             paths = held(paths, base)
-        beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths]
-        under[(n, lab)] = unary_union(beads_) if beads_ else None
+            if not g["stands"]:
+                paths = _no_crumbs(paths, under.get((n, lab)), [translate(q, sh[0], sh[1]) if q is not None else None
+                                                                for q in (g["A"].get(k) for k in sorted(g["P"]) if z < k <= z + 1.0 + 1e-6)])
+        over[(n, lab)] = left
+        own = contacts([q + sh for q in g["lines"]], z, g["h"][z] / 2, g["welds"])
+        own = own[0] if g["welds"] else own
+        if len(own):                     # how much of the weld has the anchor's plastic under it, printed
+            laid_ = paths + ([] if top is None else solid_paths(top, out_in, free))
+            on = shapely.contains_xy(unary_union([LineString(q).buffer(1.4 * LW, 4) for q in laid_]), own[:, 0], own[:, 1]) if laid_ else np.zeros(len(own), bool)
+            if (n, lab) in bead:
+                on |= shapely.contains_xy(bead[(n, lab)].buffer(0.9 * LW), own[:, 0], own[:, 1])
+            for q in side.get((n, lab), ()):     # under a steep wall it holds the edge from the side, up to 1.2 mm lower
+                on |= shapely.contains_xy(q[1], own[:, 0], own[:, 1]) if z - q[0] <= 1.2 + 1e-6 else False
+            stats["weld"] += len(own); stats["bare"] += int((~on).sum())
+            stats["bare_at"] += [(round(float(x), 2), round(float(y), 2), z) for x, y in own[~on]]
+        soft_paths = held(clip(solid_paths(top, out_in, free), out_in), base) if top is not None else []
+        if dash:
+            paths = ordered(paths)
+        beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths + soft_paths]
+        under[(n, lab)] = bead[(n, lab)] = unary_union(beads_) if beads_ else None
+        if beads_ == []:
+            bead.pop((n, lab))
+        if beads_ and ps is not None:
+            side[(n, lab)] = [q for q in side.get((n, lab), ()) if z - q[0] <= 1.2] + [(z, unary_union(beads_).intersection(ps.buffer(0.12)).buffer(0.9 * LW))]
         solid = unary_union([sec] + beads_)    # a thin sliver prints wider
+        if not paths and not soft_paths:
+            continue
+        if soft_paths:
+            stats["soft"] += sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in soft_paths)
+            write(si[0], z, n, lab, si[1], soft_paths, 0.0, si[2])
+        bands.append((z - g["h"][z], z, solid))
         if not paths:
             continue
-        bands.append((z - g["h"][z], z, solid))
         if first:
             feet.append((i, z, n, lab, st, paths, sec, ps, solid))
         elif not write(i, z, n, lab, st, paths, 0.0):
@@ -770,7 +1160,9 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         out += swap.get(i, (ln,))
     log(f"anchors: {stats['objects']} object(s), {stats['instances']} instance(s), {stats['blocks']} blocks, "
         f"{stats['length'] / 1000:.2f} m (brim {bw:g} mm gap {bgap:g}, {stats['brim'] / 1000:.2f} m), "
-        f"{stats['grams']:.2f} g" + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else "")
+        f"{stats['grams']:.2f} g" + (f", {100 * stats['bare'] / stats['weld']:.0f} % of the weld lines without an anchor under them" if stats["bare"] > 0.02 * stats["weld"] else "")
+        + (f", supports cut by {stats['cut'] / 1000:.2f} m" if stats["cut"] else "")
+        + (f", {stats['soft'] / 1000:.2f} m of the weld with the support interface filament" if stats["soft"] else "")
         + (f", supports replaced {stats['instead'] / 1000:.2f} m" if stats["instead"] else "")
         + (f", the part's brim cut by {stats['cut_brim'] / 1000:.2f} m" if stats["cut_brim"] else ""))
     return out, stats
