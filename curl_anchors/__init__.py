@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.5.2"
+# version = "0.5.3"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -99,10 +99,10 @@ _DEFAULTS = {"enabled": True,
              "replace_supports": True,  # where an enforcer or enforcer paint asks for anchors: no supports there
              "on_part": True,         # an edge with the part itself below gets an anchor from there
              "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
-             "weld_gap": 0.0,         # factor on the gaps of the dashed weld worked out from the shrinkage: 0 = a whole weld, -1 = as worked out
+             "weld_gap": -1.0,        # factor on the gaps of the dashed weld worked out from the shrinkage: 0 = a whole weld, -1 = as worked out
              "weld_dash": -1.0,       # factor on the welded stretches between them, -1 = as worked out
-             "weld_edges": True,      # dashes on the anchors along the edges too; False = only on those between them
-             "weld_feet": True,       # dashes under the anchors that stand on the part
+             "weld_edges": False,     # dashes on the anchors along the edges too; False = only on those between them
+             "weld_feet": False,      # dashes under the anchors that stand on the part
              "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
              "brim_gap": 0.0}         # mm between that brim and the anchor, 0 = fused; to the part a line's width at least
@@ -128,6 +128,9 @@ _CONFIG_UI = """
            background: var(--orca-bg, #eee); color: inherit; cursor: pointer; }
   button.main { background: var(--orca-accent, #009688); color: var(--orca-accent-fg, #fff); border-color: transparent; }
   button:disabled { opacity: .45; cursor: default; }
+  input.bad { border-color: #c62828; }
+  #note { margin-right: auto; align-self: center; }
+  #note.bad { color: #c62828; }
   input:focus-visible, button:focus-visible { outline: 2px solid var(--orca-accent, #009688); outline-offset: 1px; }
 </style>
 <div class="row"><label for="enabled">Anchors</label>
@@ -153,10 +156,10 @@ _CONFIG_UI = """
   <span class="hint">with gaps only: the welded stretches between them, about 2 mm. -1 = worked out by the plugin, any other number multiplies them</span></div>
 <div class="row"><label for="weld_edges">Dashes at the edges</label>
   <span><input type="checkbox" id="weld_edges"></span>
-  <span class="hint">off = the anchors along the edges of a surface are welded whole, only those between them come in dashes</span></div>
+  <span class="hint">on = the anchors along the edges of a surface come in dashes too, they hold less there; off = they are welded whole, only those between them come in dashes</span></div>
 <div class="row"><label for="weld_feet">Dashes at the foot</label>
   <span><input type="checkbox" id="weld_feet"></span>
-  <span class="hint">an anchor that stands on the part, not on the bed: its foot comes in dashes too, so that it breaks off at both ends; off = the foot is welded whole</span></div>
+  <span class="hint">an anchor that stands on the part, not on the bed: on = its foot comes in dashes too, so that it breaks off at both ends; off = the foot is welded whole</span></div>
 <div class="row"><label for="weld_interface">Interface weld width</label>
   <span><input type="number" id="weld_interface" min="0" max="3" step="0.1"><span class="unit">mm</span></span>
   <span class="hint">the weld is printed with the filament set as Support interface filament, wider and without gaps, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>
@@ -167,6 +170,7 @@ _CONFIG_UI = """
   <span><input type="number" id="brim_gap" min="0" max="3" step="0.05"><span class="unit">mm</span></span>
   <span class="hint">gap between that brim and the anchor; 0 = the brim is fused to it. It keeps a line's width or more off the part</span></div>
 <div class="bar">
+  <span id="note" class="hint" role="status"></span>
   <button id="restore">Restore defaults</button>
   <button id="save" class="main" disabled>Save</button>
 </div>
@@ -176,12 +180,40 @@ _CONFIG_UI = """
   var KEYS = Object.keys(DEF), saved = {};
   function read() {
     var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked,
-              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked };
+              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked, rev: 2 };
     ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_interface", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
-      c[k] = isFinite(v) && (v >= 0 || (v === -1 && DEF[k] === -1)) ? v : DEF[k];
+      c[k] = isFinite(v) && (v >= 0 || (v === -1 && $(k).min === "-1")) ? v : DEF[k];
     });
     return c;
+  }
+  // A decimal comma: WebKit drops it from a number field, and 0,35 became 35.
+  function comma(e, t) {
+    if (e.target.type !== "number" || t.indexOf(",") < 0) return;
+    e.preventDefault();
+    document.execCommand("insertText", false, t.trim().replace(",", "."));
+  }
+  document.addEventListener("keydown", function (e) { if (!e.metaKey && !e.ctrlKey) comma(e, e.key); });
+  document.addEventListener("paste", function (e) { comma(e, e.clipboardData.getData("text/plain")); });
+  // Save is off for a reason, and the page says which.
+  var justSaved = false;
+  function fault() {
+    var text = "";
+    document.querySelectorAll("input[type=number]").forEach(function (e) {
+      var v = e.validity, own = e.min === "-1" && e.value < 0 && e.value > -1;
+      var bad = !e.disabled && (v.badInput || v.rangeUnderflow || v.rangeOverflow || own || e.value === "");
+      e.classList.toggle("bad", bad);
+      if (bad && !text) text = document.querySelector("label[for=" + (e.id === "speed_max" ? "speed_min" : e.id) + "]").textContent + ": " +
+        (e.min === "-1" ? "-1, or 0" : e.min) + " to " + e.max;
+    });
+    return text;
+  }
+  function note(ro, dirty) {
+    var f = ro ? "" : fault(), n = document.getElementById("note");
+    if (dirty) justSaved = false;
+    n.className = f ? "hint bad" : "hint";
+    n.textContent = ro ? "These settings are read-only" : f || (dirty ? "Not saved yet" : justSaved ? "Saved" : "Nothing changed");
+    document.getElementById("save").disabled = ro || !!f || !dirty;
   }
   function dirty() { return JSON.stringify(read()) !== JSON.stringify(saved); }
   function refresh() {
@@ -198,7 +230,7 @@ _CONFIG_UI = """
     $("weld_interface").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
     $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
-    $("save").disabled = ro || !dirty();
+    note(ro, dirty());
     $("restore").disabled = ro || (ctx.scope === "preset" && !ctx.hasPresetOverride);
   }
   function show(cfg) {
@@ -214,7 +246,7 @@ _CONFIG_UI = """
     $("weld_dash").value = c.weld_dash;
     $("weld_interface").value = c.weld_interface;
     $("brim_width").value = c.brim_width;
-    $("brim_gap").value = c.brim_gap === 0.1 ? 0 : c.brim_gap;       // the default of 0.5.1 and older
+    $("brim_gap").value = c.brim_gap === 0.1 && !(c.rev >= 2) ? 0 : c.brim_gap;       // the default of 0.5.1 and older, which saved no rev
     saved = read();
     refresh();
   }
@@ -222,7 +254,7 @@ _CONFIG_UI = """
     $(k).addEventListener("input", refresh);
     $(k).addEventListener("change", refresh);
   });
-  $("save").addEventListener("click", function () { window.orca.saveConfig(read()); });
+  $("save").addEventListener("click", function () { var c = read(); justSaved = true; window.orca.saveConfig(c); });
   $("restore").addEventListener("click", function () { window.orca.restoreDefaults(); });
   window.orca.onConfig(show);
 </script>
@@ -371,7 +403,7 @@ def _cfg(self):
     except (TypeError, ValueError):
         c = {}
     c = {**_DEFAULTS, **(c if isinstance(c, dict) else {})}
-    if c["brim_gap"] == 0.1:             # saved by 0.5.1 and older, where it was the default: the brim lies close by the anchor now
+    if c["brim_gap"] == 0.1 and "rev" not in c:      # saved by 0.5.1 and older, where it was the default: the brim lies close by the anchor now
         c["brim_gap"] = 0.0
     return c
 

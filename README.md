@@ -60,10 +60,10 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Replace supports | on | with supports on: where an enforcer or enforcer painting gets anchors, no supports are printed; off = both |
 | Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
 | Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
-| Weld gaps | 0 | 0 = no gaps, welded all along; -1 = the weld comes in dashes and the plugin works out the gaps; any other number multiplies the gaps it works out, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
+| Weld gaps | -1 | -1 = the weld comes in dashes and the plugin works out the gaps; 0 = no gaps, welded all along; any other number multiplies the gaps it works out, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
 | Weld length | -1 | with gaps only: the welded stretches between them, worked out too; any other number multiplies them |
-| Dashes at the edges | on | with gaps only: off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes |
-| Dashes at the foot | on | with gaps only: an anchor that stands on the part, not on the bed: its foot comes in dashes too, so it breaks off at both ends; off = the foot is welded whole |
+| Dashes at the edges | off | with gaps only: off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes; on = all of them do |
+| Dashes at the foot | off | with gaps only, for an anchor that stands on the part, not on the bed: off = its foot is welded whole; on = the foot comes in dashes too, so the anchor breaks off at both ends |
 | Interface weld width | 0 mm | the weld is printed with the support interface filament and is this wide; 0 = with the filament of the part |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0 mm | gap between that brim and the anchor; 0 = fused to it. To the part the brim always keeps a line's width; the part's own brim is cut 0.1 mm off the anchor |
@@ -107,7 +107,7 @@ One line touches the part, a quarter of a millimetre long; right behind it the a
 
 On the bed the anchor and its brim keep at least a line's width away from the part, while the brim itself is fused to the anchor.
 
-With **Weld gaps** at -1 the weld comes in dashes and breaks off easier. The plugin works them out for every place of every line:
+With **Weld gaps** at -1, the default, the weld of the anchors between the edges comes in dashes and breaks off easier. Those at the edges and corners are welded whole. The plugin works them out for every place of every line:
 
 - They are counted in layers: one layer welded, then one or two left out. Where the shrinkage pulls harder two or three layers in a row are
   welded for one left out, never more. Only a line that lies in one layer, such as the edge of a level shelf, is cut along the layer: 2 mm welded, up to
@@ -115,12 +115,12 @@ With **Weld gaps** at -1 the weld comes in dashes and breaks off easier. The plu
 - The pull is strongest at the free end of a line and fades towards its root, where the part or the bed holds the edge anyway. So the dashes
   are dense at the free end and thin out to the root. A line with two free ends is dense at both. The pull grows with the thickness of the part above, with the distance
   to the next anchor and with the shrinkage of the filament (its preset, or the usual figure where that is left at 100 %). A free end is always welded for 2 to 3 mm.
-- Anchors at the edges and corners of the part, sharp or rounded, take about twice the pull and are welded closer.
-- An anchor that stands on the part has a second weld, at its foot, in dashes of the same kind. It gets no brim: the part under it is its brim.
+- Anchors at the edges and corners of the part, sharp or rounded, take about twice the pull. That is why they are welded whole, and closer than the others with **Dashes at the edges** on.
+- An anchor that stands on the part has a second weld, at its foot, whole or, with **Dashes at the foot** on, in dashes of the same kind. It gets no brim: the part under it is its brim.
 - In a layer by layer shrinkage model such a weld covers 50 to 85 % of a line, and the edge lifts as much as with a whole weld (to 0.002 mm).
   The ends of a line carry the most, as much as those of a whole weld; between them the dashes carry up to 20 MPa instead of 12.
 
-**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 (the default) welds the whole line. With **Dashes at the edges**
+**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 welds the whole line. With **Dashes at the edges**
 off the anchors at edges and corners are welded whole and only those between them come in dashes. With **Dashes at the foot** off the anchors that stand on the part
 have a whole foot.
 
