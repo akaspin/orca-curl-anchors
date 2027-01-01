@@ -343,6 +343,30 @@ def test_an_anchors_brim_leaves_room_for_the_next_object():
     assert first and min(LineString(P).distance(foot) for P in first) >= G.LW / 2 - 0.06      # touches at most
 
 
+def test_no_slot_between_an_anchor_and_its_brim():
+    """The first ring was cut away where a bead of the anchor came out of its section by a hair (user, 2027-01-01, on a screenshot)."""
+    from shapely.geometry import LineString, Point
+    from shapely.ops import unary_union
+    foot = Point(0, 0).buffer(3, 32); laid = unary_union([foot] + [LineString([(2.9 * np.cos(t), 2.9 * np.sin(t)), (2.9 * np.cos(t + .4), 2.9 * np.sin(t + .4))]).buffer(G.LW / 2, 4) for t in np.arange(0, 6.2, 1)])
+    rings = G.brim_paths(laid, laid, None, 2, 0)
+    around = laid.buffer(1.5).difference(unary_union([laid] + [LineString(q).buffer(G.LW / 2) for q in rings]))
+    assert around.buffer(-0.05).area < 0.05
+
+
+def test_a_narrow_slot_in_the_foot_gets_a_line():
+    from shapely.geometry import LineString, box
+    from shapely.ops import unary_union
+    foot = unary_union([box(0, 0, 12, 2), box(0, 2.32, 12, 4.32)]); near = lambda q, g: LineString(q).distance(g)
+    slot = box(-1, 2.0, 13, 2.32); inside = lambda out: [q for q in out if LineString(q).within(slot)]
+    assert sum(LineString(q).length for q in inside(G.brim_paths(foot, foot, None, 2, 0))) > 8
+    assert not inside(G.brim_paths(foot, foot, None, 2, 0.3))                               # a gap asked for stays
+    lines = [np.array([(0.1, y), (11.9, y)]) for y in (0.21, 0.63, 1.05, 1.47, 2.21, 2.63)]      # the beads leave a slot inside the footprint
+    whole = box(-0.11, 0, 12.11, 2.84); got = G.brim_paths(whole, whole, None, 2, 0, None, lines)
+    assert sum(LineString(q).length for q in got if LineString(q).within(box(0, 1.68, 12, 2.0))) > 8
+    keep = box(5, 1, 7, 3)
+    assert all(near(q, keep) >= G.LW / 2 - 0.01 for q in inside(G.brim_paths(foot, foot, None, 2, 0, keep)))
+
+
 def test_the_brim_keeps_out_of_a_support_blocker():
     import trimesh
     import zones

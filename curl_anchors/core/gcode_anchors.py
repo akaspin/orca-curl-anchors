@@ -15,6 +15,7 @@ others `;TYPE:`); the anchors are tagged `Anchor` in the file's own one.
 
   gcode_anchors.py <base.gcode.3mf> <part.stl> <anchors.stl> <out.gcode.3mf> --shift x y
 """
+import functools
 import sys, re, io, zipfile, hashlib, argparse, warnings, collections
 warnings.filterwarnings("ignore")
 import numpy as np
@@ -22,9 +23,10 @@ import shapely
 import shapely.ops
 import trimesh
 from shapely.geometry import Polygon, MultiPolygon, LineString, Point
-from shapely.ops import linemerge, unary_union
+from shapely.ops import substring, linemerge, unary_union
 
-LW = 0.42; H = 0.2; WELD = 0.15; GAP = 0.25; APART = 1.2; GAP_MAX = 3.0; DASH = 2.0; EDGE = 2.2; HOLDS = 14.0; RETRACT = 0.4; LEAST = 1.2; MOST = 2.0; NECK = 0.5; SHARP = 0.25; CLEAR = 0.15; HOP = 0.4
+LW = 0.42; H = 0.2; WELD = 0.15; GAP = 0.25; APART = 1.2; GAP_MAX = 3.0; DASH = 2.0; EDGE = 2.2; HOLDS = 14.0; RETRACT = 0.4; LEAST = 1.2; MOST = 2.0; NECK = 0.5; SHARP = 0.25; CLEAR = 0.15; HOP = 0.4; TWIN = 0.2; AHEAD = 0.35; SHORT = 0.4
+LINE = 0.42         # mm, the line of a 0.4 mm nozzle: the sizes of a nose are given for it and grow with the line, _size
 CUT_GAP = 0.1       # mm between the anchor and a support line that was cut
 BLOCK_VOL = 1.0     # mm3 of an anchor inside another object that leaves the anchor out
 F_PRINT = 2400; F_FIRST = 1800; F_TRAVEL = 30000; F_Z = 3000; F_RETRACT = 1800
@@ -42,7 +44,7 @@ def _whole(loops):
 
 def sections(mesh, zs):
     """trimesh loses an outline that touches itself, or leaves it open, now and then: a layer goes missing and all of the
-    anchor above it with it. So every section is checked against manifold's, by area, and taken from there if it is off."""
+    anchor above it with it, or cracks an outline in two. So every section is checked against manifold's, by area, and taken from there if it is off."""
     import manifold3d as m3
     out = []
     zs = list(zs); secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=zs)
@@ -56,13 +58,19 @@ def sections(mesh, zs):
         if whole:
             c = solid.slice(float(z)); a = c.area()
             # at the height of a level face the two may take either side of it: only an outline trimesh has trouble with counts
-            if abs(a - (0.0 if g is None else g.area)) > 0.02 * a + 0.05 and (
+            if abs(a - (0.0 if g is None else g.area)) > min(0.02 * a, 0.05) and (        # a crack a hair wide across one anchor of many is that little
                     s is not None or min(solid.slice(float(z) + d).area() for d in (-0.02, 0.02)) > 0.5 * a):
                 g = _whole(c.to_polygons())
         elif s is not None and any(p is None for p in s.polygons_closed):
             g = _whole(s.discrete)
         out.append(g if g is not None and not g.is_empty else None)
     return out
+
+
+@functools.lru_cache(maxsize=64)
+def _fat(g, d, n=16):
+    """g grown by d: on one layer the same outline is grown by the same width for every nose, corner and line."""
+    return g.buffer(d, n)
 
 
 def polys(g):
@@ -138,26 +146,35 @@ def paths_for(sec, first, region=None, free=None):
     return out
 
 
-def lined(sec, over, region, free=None):
+def lined(sec, over, region, free=None, loops=None, tied=()):
     """paths_for a section under a level line: loops where it is wide, elsewhere one stroke along the line itself. Cut out of
     the section by its shape the strokes jumped from side to side, and at a crossing of two lines went missing.
-    over: the lines seen from above, those little higher than this layer."""
+    over: the lines seen from above, those little higher than this layer; tied: where other lines are welded on this layer: the loop has
+    their noses, so it is laid whole."""
     out = []; R = region if free is None else free; R = R.buffer(-0.005)     # clip drops what lies right on its border
     for p in polys(sec):
         if p.area < 0.02:
             continue
-        mine = [t for q in over for t in _onto(q, R, p)]
-        if not mine:
+        mine = [t for q in over for t in _onto(q, R, p)]; laid = []
+        if loops is not None:                                   # where the top is no wider than two lines, its weld line alone
+            wide = any(q.length > 4 and not q.buffer(-1.1 * LW).is_empty for q in polys(p.buffer(-LW, 8).buffer(LW + 0.01, 8).intersection(p)))
+            laid = loops(p) if wide or not mine or any(p.distance(w) < 0.05 for w in tied) else []
+        if not mine and not laid:
             out += paths_for(p, False, region, free)
             continue
-        wide = p.buffer(-0.8 * LW, 8).buffer(0.8 * LW + 0.01, 8).intersection(p)
-        rings = [g for q in polys(wide) if not q.buffer(-LW).is_empty for g in polys(q.buffer(-LW / 2, join_style=2)) if g.length >= 1.8]
-        laid = [np.array(c.coords) for g in rings for c in (g.exterior, *g.interiors)]
-        full = unary_union([Polygon(g.exterior) for g in rings]); busy = Polygon()
+        if loops is None:
+            wide = p.buffer(-0.8 * LW, 8).buffer(0.8 * LW + 0.01, 8).intersection(p)
+            rings = [g for q in polys(wide) if not q.buffer(-LW).is_empty for g in polys(q.buffer(-LW / 2, join_style=2)) if g.length >= 1.8]
+            laid = [np.array(c.coords) for g in rings for c in (g.exterior, *g.interiors)]
+        else:
+            rings = [Polygon(q).buffer(0) for q in laid if len(q) > 3 and np.hypot(*(q[0] - q[-1])) < 1e-6]
+        full = unary_union([Polygon(g.exterior) for q in rings for g in polys(q)]); busy = Polygon() if loops is None or not laid else unary_union([LineString(q).buffer(0.7 * LW, 8) for q in laid])
         for t in sorted(mine, key=lambda t: -t.length):     # a crossing one ends at the side of the first
             q = t.difference(full).difference(busy)
             q = [g for g in getattr(q, "geoms", [q]) if g.length > 0.3 or (g.length > 0.05 and g.distance(full) < 0.05)]
             laid += [np.array(g.coords) for g in q]; busy = unary_union([busy] + [g.buffer(0.6 * LW, 8) for g in q])
+        if loops is not None:
+            laid = _taken_in(laid, p.intersection(R))
         for _ in range(4):                                  # a neck between a line's end and a loop: straight across
             bits = [[t for t in laid if LineString(t).intersects(b)] for b in polys(unary_union([LineString(q).buffer(0.3, 4) for q in laid]))]
             if len(bits) < 2:
@@ -175,9 +192,32 @@ def lined(sec, over, region, free=None):
     return out
 
 
+def _taken_in(laid, room, short=3.0, far=1.5):
+    """The short strokes beside a loop made a part of it: the loop goes out along the stroke and back, one path and no scrap with a
+    start and a stop of its own on every layer."""
+    shut = [q for q in laid if len(q) > 3 and np.hypot(*(q[0] - q[-1])) < 1e-6]; rest = [q for q in laid if not any(q is t for t in shut)]
+    for t in sorted((q for q in rest if LineString(q).length <= short), key=lambda q: -LineString(q).length):
+        g = LineString(t); k = min(range(len(shut)), key=lambda i: LineString(shut[i]).distance(g), default=None)
+        if k is None or LineString(shut[k]).distance(g) > far:
+            continue
+        ring = Polygon(shut[k]).buffer(0); way = unary_union([g, LineString(shapely.ops.nearest_points(g, ring))])
+        new = ring.union(way.buffer(TWIN / 2, cap_style=2, join_style=2)); new = max(polys(new.union(new.buffer(0.3, 8).buffer(-0.3, 8)).intersection(ring.union(room))), key=lambda q: q.area, default=Polygon())
+        if new.is_empty or way.difference(room.buffer(0.05)).length > 0.1:
+            continue
+        c = np.array(new.exterior.simplify(0.01).coords)[:-1]; c = np.roll(c, -int(shapely.distance(shapely.points(c), g).argmax()), axis=0)
+        shut[k] = np.vstack([c, c[:1]]); rest = [q for q in rest if q is not t]
+    while True:                                             # two strokes that end side by side are one, where either is short
+        g = [(np.hypot(*(a[i] - b[j])), m, n, i, j) for m, a in enumerate(rest) for n, b in enumerate(rest[:m]) for i in (0, -1) for j in (0, -1) if min(LineString(a).length, LineString(b).length) <= short]
+        g = [t for t in g if t[0] <= 1.2 * LW]
+        if not g:
+            return shut + rest
+        _, m, n, i, j = min(g); a, b = rest[m], rest[n]
+        rest = [q for k, q in enumerate(rest) if k not in (m, n)] + [np.vstack([a if i else a[::-1], b[::-1] if j else b])]
+
+
 def _onto(q, region, p):
     """The stretches of the line q over the section p, moved to where a bead may go, not farther than its own width."""
-    g = LineString(q[:, :2]).intersection(p.buffer(0.1)) if len(q) > 1 else Polygon(); out = []
+    g = LineString(q[:, :2]).intersection(_fat(p, 0.1)) if len(q) > 1 else Polygon(); out = []
     for t in getattr(shapely.line_merge(g) if g.geom_type == "MultiLineString" else g, "geoms", [g]):
         if t.geom_type != "LineString" or t.length < 0.3 or region.is_empty:
             continue
@@ -205,7 +245,111 @@ def over_of(lines, z, high=2.0):
     return out
 
 
-def one_pass(sec, cp, region, free, near=NECK, spots=None, part=None, cut=None, away=None, soon=(), barred=None, over=(), deep=None, below=None, space=None):
+def _core(p, part=None, keep=GAP, least=1.8):
+    """Where the bead centres of an anchor's loop run on a layer: half a line inside its section and `keep` mm clear of the part
+    beside it, without the slivers and barbs that are left where the one cuts into the other."""
+    c = p.buffer(-LW / 2, 8)
+    if part is not None:
+        c = c.difference(_fat(part, LW / 2 + keep, 8))
+    c = c.buffer(-0.12, 8).buffer(0.12, 8)
+    return [q for q in polys(c) if q.length >= least]
+
+
+def _way(a, n, core, near, part, far=4.0):
+    """The way of a nose: from the point a off the part, square to it (n) for AHEAD mm and on into the loop (core); turned aside
+    only as much as it takes to get there clear of the part. None where there is no loop within `far` mm."""
+    best = None; ahead = _size(AHEAD); stay = None if part is None else _fat(part, LW / 2 + CLEAR, 8)
+    at = Point(*(a - n * (LW / 2 - WELD))); inner = 180.0 if part is None else np.degrees(part.intersection(at.buffer(0.5, 16)).area / 0.125)
+    fan = 0.5 * float(np.clip((180 - inner) / 2, 0, 60))              # at a corner every way between the normals of its two sides is square off it: half of that
+    for turn in (0, 10, -10, 20, -20, 30, -30, 45, -45, 60, -60, 80, -80):
+        t = np.radians(turn); d = np.array([n[0] * np.cos(t) - n[1] * np.sin(t), n[0] * np.sin(t) + n[1] * np.cos(t)]); e = a + d * ahead
+        c = np.array(shapely.ops.nearest_points(Point(*e), core)[1].coords[0]); v = c - e; m = np.hypot(*v)
+        if m > far:
+            continue
+        bend = 0.0 if m < 0.05 else np.degrees(np.arccos(np.clip(v @ d / m, -1, 1)))
+        q = LineString([a, e, c] if m > 0.02 else [a, e])
+        bad = 0.0 if stay is None or q.length <= ahead else shapely.ops.substring(q, ahead, q.length).intersection(stay).length
+        cost = abs(turn) / 90 + max(abs(turn) - fan, 0) / 15 + m + bend / 90 + 4 * bad + (0 if near is None else near(q))
+        if best is None or cost < best[0] - 1e-6:
+            best = (cost, q)
+    return None if best is None else best[1]
+
+
+def nosed(p, welds, part, below=None, space=None, tip=0.0, one=False, deep=None, keep=GAP):
+    """The lines of an anchor on a layer whose welds are spots, built and not cut out: the loop inside its section, clear of the
+    part (_core), and from every weld a nose into it. Where the nose touches is set by the part's own outline on this layer: the
+    point of it nearest to the anchor's line, the bead WELD mm deep into the part there, always; from there it runs square off the
+    part, sharp, and opens into the loop. All of it is one closed line that starts on the far side, so that the plastic flows
+    by the time it gets to the part. one: a single line for the first SHORT mm; tip: mm between the two lines at the part;
+    deep, below, space: as in one_pass, for the last of an anchor, which has no loop: a nose alone, no shorter than its load needs."""
+    core = _core(p, part, keep); body = unary_union(core) if core else Polygon(); wide = _size(TWIN); add = []; lone = []; ends = []
+    bed = None if below is None or below.is_empty else below.buffer(LW / 4)
+    for w in welds:
+        a = np.array([w.x, w.y]); n = _normal(part, a) if part is not None else None
+        if part is not None:
+            e = np.array(shapely.ops.nearest_points(part.boundary, w)[0].coords[0]); a = e if np.hypot(*(e - a)) < LW else a
+        if n is None:
+            n = _axis(p, w, part)
+        a = a + n * (LW / 2 - WELD); ends.append(a)
+        q = None if body.is_empty else _way(a, n, body, None, part)
+        if q is None:                                       # the last of it
+            need = LEAST if deep is None or not len(deep) else float(np.clip(1.2 * deep[np.hypot(*(deep[:, :2] - a).T).argmin(), 2], LEAST, MOST)); best = None
+            for m in (need, 0.85 * need, 0.7 * need, 0.5 * need):
+                for turn in (0, 12, -12, 24, -24, 36, -36, 48, -48, 60, -60, 75, -75):
+                    if best is not None and abs(turn) / 90 + (need - m) >= best[0] - 1e-6:       # cannot get better
+                        break
+                    t = np.radians(turn); d = np.array([n[0] * np.cos(t) - n[1] * np.sin(t), n[0] * np.sin(t) + n[1] * np.cos(t)])
+                    f = a + n * 0.3 * min(1.0, np.cos(t)); g = LineString([a, f, f + d * (m - 0.3)])
+                    off = 0.0 if bed is None else g.difference(bed).length; out = 0.0 if space is None else g.buffer(wide / 2, 2, cap_style=2).difference(space.buffer(0.02)).area / wide
+                    hit = 0.0 if part is None else shapely.ops.substring(g, min(0.6, m), m).intersection(part.buffer(LW / 2 + 0.05)).length
+                    cost = 6 * max(off - 0.1, 0) + 6 * out + 6 * hit + abs(turn) / 90 + (need - m)
+                    if best is None or cost < best[0] - 1e-6:
+                        best = (cost, g)
+            q = best[1]
+        else:                                               # into the loop, not only up to it
+            c, b = np.array(q.coords[-1]), np.array(q.coords[-2]); d = (c - b) / max(np.hypot(*(c - b)), 1e-9); q = LineString(np.vstack([np.array(q.coords), c + d * 0.15]))
+        if one:
+            s = min(_size(SHORT), 0.5 * q.length); lone.append(np.array(shapely.ops.substring(q, 0, s).coords)); add.append(shapely.ops.substring(q, s, q.length).buffer(wide / 2, cap_style=2, join_style=1))
+        else:
+            add.append(_wedge(q, tip, max(wide, tip), part))
+            e = Point(q.interpolate(min(_size(AHEAD), q.length))); near = body.intersection(e.buffer(1.0, 16)) if not body.is_empty else body
+            if not near.is_empty and near.distance(e) < 0.6:                # narrowing toward the nose, no shoulders
+                f = unary_union([near, e]).convex_hull; add.append(f if part is None else unary_union(polys(f.difference(_fat(part, LW / 2 + CLEAR, 8)))))
+    g = unary_union([body] + add)
+    if add and not body.is_empty:                           # the corners where a nose runs into the loop filled
+        r = 0.4; f = g.buffer(r, 12).buffer(-r, 12).difference(g)
+        if part is not None:
+            f = f.difference(_fat(part, LW / 2 + keep, 8))
+        g = unary_union([g] + [q.buffer(0.01) for q in polys(f) if q.area > 0.002])
+    if space is not None:
+        g = g.intersection(space.buffer(0.02))
+    g = [q for q in polys(g) if not ends or min(q.distance(Point(*e)) for e in ends) < 0.05 or any(q.intersects(t) for t in core)]
+    out = []
+    for q in g:
+        r = np.array(q.exterior.simplify(0.01).coords)[:-1]
+        if len(r) < 3:
+            continue
+        if ends:
+            r = np.roll(r, -int(np.min([np.hypot(*(r - e).T) for e in ends], 0).argmax()), axis=0)
+        out.append(np.vstack([r, r[:1]])); out += [np.array(h.simplify(0.01).coords) for h in q.interiors if h.length >= 1.0]
+    return lone + out
+
+
+def _gathered(sec, welds, part, far=1.3):
+    """The section with the welds that stand as spots of their own beside an anchor tied to it: a nose of its loop. Left alone each
+    gets a loop, long enough to print, that lies across the anchor's."""
+    each = polys(sec); body = None if part is None else part.buffer(LW / 2, 8); big = [p for p in each if p.area >= 1.5]; small = [p for p in each if p.area < 1.5]; out = sec
+    for p in small if big else ():
+        g = min(big, key=p.distance); w = [w for w in welds if p.distance(w) < 0.05]; g = g if body is None else g.difference(body)       # not through the part
+        if not w or g.is_empty or w[0].distance(g) > far:
+            continue
+        a = w[0]; b = shapely.ops.nearest_points(a, g)[1]; way = LineString([a, b, (b.x + 0.3 * (b.x - a.x) / max(a.distance(b), 1e-6), b.y + 0.3 * (b.y - a.y) / max(a.distance(b), 1e-6))])
+        if part is None or LineString([shapely.line_interpolate_point(way, LW / 2), b]).intersection(part).length < 0.1:
+            out = out.union(way.buffer(LW / 2 + 0.02, 8) if part is None else way.buffer(LW / 2 + 0.02, 8).difference(part.buffer(-WELD)))
+    return out
+
+
+def one_pass(sec, cp, region, free, near=NECK, spots=None, part=None, cut=None, away=None, soon=(), barred=None, over=(), deep=None, below=None, space=None, tip=0.0, one=False):
     """paths_for a section whose weld is a spot (a steep line crosses the layer): one stroke goes to it from a loop that
     starts `near` mm away. A loop there touches the part twice, beside the stroke (user, 2026-12-31: do not overdo the weld).
     The stroke runs along the anchor's axis and the loop has a round nose on that axis; where the section is too thin for a
@@ -213,7 +357,7 @@ def one_pass(sec, cp, region, free, near=NECK, spots=None, part=None, cut=None, 
     spots: where the lines cross the layer, welded here (in cp) or not; cut: what the gaps between dashes take off the other
     sections, away: where no bead goes at a spot in a gap; part: the part's section; soon: where a line starts a little higher;
     barred: the forbidden zone on this layer, the anchor comes short of the weld there; over: as in lined;
-    deep: [x, y, mm below the upper end of its line] of the spots, the anchor carries more the deeper it is; below: the beads under this layer; space: where bead centres may go under the end of a line: _long, _doubled."""
+    deep: [x, y, mm below the upper end of its line] of the spots, the anchor carries more the deeper it is; below: the beads under this layer; space: where bead centres may go under the end of a line: _long, _doubled; tip: the length of the nose."""
     def places(lines):
         g = [q for pts in lines if len(pts) for q in polys(unary_union([Point(*q).buffer(0.15, 4) for q in np.asarray(pts)[:, :2]]))]
         small = [np.hypot(q.bounds[2] - q.bounds[0], q.bounds[3] - q.bounds[1]) <= 1.9 for q in g]; at = []
@@ -224,76 +368,28 @@ def one_pass(sec, cp, region, free, near=NECK, spots=None, part=None, cut=None, 
     every, runs = places([cp] if spots is None else spots); out = []; soon = [Point(*q) for q in soon]
     tied = shapely.points(cp[:, :2]) if len(cp) else np.array([])
     flat = [q for q in over if (n := np.hypot(*(q[-1, :2] - q[0, :2]))) >= 2.0 and n > 1.4 * np.ptp(q[:, 2])]
-    for p in polys(sec):
+    for p in polys(_gathered(sec, every, part)):
         own = [w for w in every if p.distance(w) < 0.05]
         own += [w for w in every if barred is not None and 0.05 <= p.distance(w) < 1.5 and barred.distance(w) < 0.6 and all(w.distance(t) > 1.0 for t in own)]
         own += [w for w in soon if p.distance(w) < 1.0 and all(w.distance(t) > 1.0 for t in own)]
         if not own or any(p.distance(q) < 0.05 for q in runs) or any(LineString(q[:, :2]).intersection(p).length > 1.5 for q in flat):
             for g in [p] if cut is None else polys(p.difference(cut)):
-                got = lined(g, over, region, free); out += got
-                for w in own if got else ():                # a steep line that ends there: a stroke to it from the nearest
+                if cut is not None and g.area < min(1.2, 0.5 * p.area) and not any(g.distance(w) < 0.05 and len(tied) and shapely.distance(tied, w).min() < 0.3 for w in own):
+                    continue                                # what the gap leaves at the part of a nose that is not laid here
+                tie = [w for w in own if g.distance(w) < 0.05 and len(tied) and shapely.distance(tied, w).min() < 0.3]
+                got = lined(g, over, region, free, None if part is None else lambda t: nosed(t, [w for w in tie if t.distance(w) < 0.05], part, below, space, tip, one, deep) if _core(t, part) else [], tied=tie); out += got
+                for w in own if got else ():                # a steep line that ends there: a stroke to it from the nearest, no farther
                     all_ = unary_union([LineString(q) for q in got])
                     if g.distance(w) < 0.05 and 0.3 < all_.distance(w) < 4.0:
                         q = LineString([w, shapely.ops.nearest_points(w, all_)[1]]); q = q if q.difference(g.buffer(0.1)).length < 0.2 else _spine(g.intersection(w.buffer(2.5)), w, _axis(g, w, part), part)
-                        out.append(np.array(q.coords)); got = got + [out[-1]]
+                        q = q if Point(q.coords[0]).distance(w) <= Point(q.coords[-1]).distance(w) else q.reverse(); hit = q.intersection(all_)
+                        if not hit.is_empty:
+                            q = shapely.ops.substring(q, 0, min(q.project(Point(*c)) for c in shapely.get_coordinates(hit)))
+                        if q.length > 0.05:
+                            n_ = len(got); got = _taken_in(got + [np.array(q.coords)], g.intersection(free)); del out[len(out) - n_:]; out += got
             continue
-        arms, reach = [], 0.5
-        for r in (0.5, 0.8, 1.1, 1.4):                      # where they part from each other
-            g = [g for g in polys(p.difference(unary_union([w.buffer(r, 16) for w in own]))) if g.area > 0.1]
-            if len(g) > len(arms):
-                arms, reach = g, r
-        arms = [(min(own, key=g.distance), g) for g in arms]            # two anchors that meet at a corner: a stroke to each
-        arms = [(w, g) for w, g in arms if g.distance(w) < reach + 0.1]
-        for w in own:                                       # several lines that end over one stem: a stroke from each
-            if all(w is not t for t, _ in arms):
-                g = min((g for _, g in arms), key=w.distance, default=p); arms.append((w, g if g.distance(w) < reach + 0.1 else p))
-        rest = p.difference(unary_union([w.buffer(0.5, 16) for w in own])); axes = []
-        for w, g in arms:                                   # behind a line across the axis `near` mm from the weld
-            u = _axis(g, w, part); axes.append(u)
-            a = np.array([w.x, w.y]); n = np.array([-u[1], u[0]]) * 3; f = a + u * near; b = a - u * 3
-            rest = rest.difference(Polygon([f - n, f + n, b + n, b - n]).intersection(w.buffer(2.5, 16)).intersection(g.buffer(0.01)))
-        if part is not None:                                # the neck is short (user, 2026-12-31), so the loop minds a slanted face itself
-            rest = rest.difference(part.buffer(GAP, 8).intersection(unary_union([w.buffer(2.5, 16) for w in own])))
-        r = 0.8 * LW; wide = unary_union(polys(rest)).buffer(-r, 12).buffer(r, 12)
-        rings = [g for q in polys(wide) for g in polys(q.buffer(-LW / 2, 12)) if g.length >= 1.8]
-        for (w, arm), u in zip(arms, axes):
-            q = None; a = np.array([w.x, w.y]); mine = [LineString(g.exterior) for g in rings if g.intersects(arm)]
-            if mine:
-                mine = unary_union(mine); hit = LineString([a, a + u * 6]).intersection(mine)
-                if hit.is_empty and mine.distance(w) < 3:
-                    hit = mine.interpolate(mine.project(w)) if mine.geom_type == "LineString" else hit
-                if not hit.is_empty:
-                    k = np.vstack([np.array(t.coords) for t in getattr(hit, "geoms", [hit])]); q = LineString([a, k[np.linalg.norm(k - a, axis=1).argmin()]])
-            looped = q is not None
-            if not looped and sum(g is arm for _, g in arms) > 1:
-                c = arm.centroid; c = c if arm.contains(c) else arm.representative_point(); q = LineString([a, (c.x, c.y)])
-            q = q if q is not None else _spine(arm.union(w.buffer(reach + 0.01, 16).intersection(p)), w, u, part)
-            need = LEAST if deep is None or not len(deep) else float(np.clip(1.2 * deep[np.hypot(*(deep[:, :2] - a).T).argmin(), 2], LEAST, MOST))
-            if not looped and p.distance(w) < 0.05:
-                q = _long(q, a, u, need, part, below, space)
-            if away is not None and not (len(tied) and shapely.distance(tied, w).min() < 0.3):
-                short = q.difference(away)              # too little left to carry the layers above: no gap there
-                if looped and short.length < LEAST and q.length - short.length > 0.05 and not any(w is t for t in soon):
-                    continue                            # a stub off the loop that does not reach the part holds nothing
-                q = short if looped or short.length >= 0.4 or p.distance(w) >= 0.05 or any(w is t for t in soon) else q
-                if q is short and not looped and q.length > 0.3:
-                    q = _long(q, a, u, need, part, below, space)
-            if p.distance(w) < 0.05 and q.geom_type == "LineString" and not q.is_empty:
-                room = free if space is None else space
-                if looped:                                  # the loop runs out into a point at the end of the neck
-                    t = min(range(len(rings)), key=lambda t: rings[t].distance(Point(*(q.coords[-1] if Point(*q.coords[0]).distance(w) < Point(*q.coords[-1]).distance(w) else q.coords[0]))))
-                    sharp = _pointed(q, a, rings[t], part, room)
-                    if sharp:
-                        rings[t] = sharp[1]; out.append(sharp[0])
-                        continue
-                else:
-                    two = _doubled(q, a, part, room, below)
-                    if two:
-                        sharp = _pointed(LineString(two[0]), a, Polygon(two[1]), part, room)
-                        out += two if sharp is None else [sharp[0], np.array(sharp[1].exterior.coords)]
-                        continue
-            out += [np.array(g.coords) for g in getattr(q, "geoms", [q]) if g.length > 0.05]
-        out += [np.array(LineString(g.exterior).simplify(0.01).coords) for g in rings] + [np.array(h.coords) for g in rings for h in g.interiors if h.length >= 1.0]
+        near = [w for w in own if len(tied) and shapely.distance(tied, w).min() < 0.3]
+        out += nosed(p, near, part, below, space, tip, one, deep)
     return out
 
 
@@ -316,17 +412,51 @@ def _long(q, a, u, need, part, below=None, space=None):
     return q
 
 
-def _pointed(q, a, ring, part, free):
+def _square(q, a, part, ring=None):
+    """The ways of the stroke q to the weld a, best first: its last AHEAD mm square to the part (user, 2026-12-31: "practically
+    perpendicular, this is very important"), then turned towards the way it had, then as it was."""
+    if part is None or q.geom_type != "LineString":
+        return [q]
+    c = np.array(q.coords); c = c if np.hypot(*(c[0] - a)) <= np.hypot(*(c[-1] - a)) else c[::-1]; n = _normal(part, a)
+    if n is None or q.length < 1.2 * (ahead := _size(AHEAD)):
+        return [q]
+    q = LineString(c); u = np.array(q.interpolate(ahead).coords[0]) - a; u /= max(np.hypot(*u), 1e-9); out = []
+    if n @ u > 0.985:
+        return [q]
+    for k in (0, 0.25, 0.5, 0.75):
+        v = (1 - k) * n + k * u
+        if np.hypot(*v) < 0.2:
+            continue
+        v /= np.hypot(*v); e = a + ahead * v; hit = None if ring is None else LineString([a, a + v * 1.5]).intersection(ring.exterior)
+        if hit is not None and not hit.is_empty:            # straight on into the loop
+            h = np.vstack([np.array(t.coords) for t in getattr(hit, "geoms", [hit])]); out.append(LineString([a, h[np.hypot(*(h - a).T).argmin()]]))
+        elif ring is not None:
+            out.append(LineString([a, e, shapely.ops.nearest_points(Point(*e), ring.exterior)[1].coords[0]]))
+        else:
+            far = np.array(shapely.ops.substring(q, min(2 * ahead, 0.8 * q.length), q.length).coords); out.append(LineString(np.vstack([a, e, far])))
+    return [t for t in out if t.length > ahead] + [q]
+
+
+def _normal(part, a, r=0.8):
+    """The way straight off the part at the point a of its side; at a corner the middle one."""
+    near = part.intersection(Point(*a).buffer(r, 16))
+    if near.is_empty or near.area < 1e-3:
+        return None
+    n = np.asarray(a) - np.array(near.centroid.coords[0]); m = np.hypot(*n)
+    return n / m if m > 0.02 else None
+
+
+def _pointed(q, a, ring, part, free, tip=SHARP):
     """The neck q from the weld a cut short and the loop drawn out into a point at its end (user, 2026-12-31: a very short thin line,
     and what comes together there sharp, not round): (neck, loop) or None."""
     if Point(q.coords[0]).distance(Point(*a)) > Point(q.coords[-1]).distance(Point(*a)):
         q = q.reverse()
-    if q.length < SHARP + 0.05 or Point(q.coords[0]).distance(Point(*a)) > 0.05:
+    if q.length < tip + 0.05 or Point(q.coords[0]).distance(Point(*a)) > 0.05:
         return None
-    if shapely.ops.substring(q, 0, SHARP).difference(free.buffer(0.08)).length > 0.05:          # no weld here: a forbidden zone
+    if shapely.ops.substring(q, 0, tip).difference(free.buffer(0.08)).length > 0.05:          # no weld here: a forbidden zone
         return None
     nose = ring.intersection(Point(q.coords[-1]).buffer(1.0, 16))
-    for s in np.arange(SHARP, q.length - 0.04, 0.05):
+    for s in np.arange(tip, q.length - 0.04, 0.05):
         new = polys(unary_union([ring, unary_union([nose, Point(q.interpolate(s))]).convex_hull]))
         if len(new) != 1 or len(new[0].interiors) != len(ring.interiors):
             continue
@@ -356,8 +486,92 @@ def _doubled(q, a, part, free, below):
     return None
 
 
-def joined(paths, near=0.1):
-    """A stroke that ends on a loop and the loop in one go, from the stroke's free end: no lift, no retraction between them."""
+def _size(v):
+    return v * LW / LINE
+
+
+def _ends(L, tip, part=None):
+    """The middle and the two ends of the start of a nose `tip` mm wide. A blunt one goes round the corner of the part it stands on:
+    square across it only its middle would touch."""
+    a, b = np.array(L.coords[0]), np.array(L.interpolate(min(_size(AHEAD), L.length)).coords[0]); d = (b - a) / max(np.hypot(*(b - a)), 1e-9); n = np.array([-d[1], d[0]])
+    ends = [a + n * tip / 2, a - n * tip / 2]
+    if part is not None and tip > 0.02:
+        off = part.distance(Point(*a)); on = np.arange(0, tip, 0.02)
+        ends = [next((e - d * t for t in on if part.distance(Point(*(e - d * t))) <= off + 0.01), e) for e in ends]
+    return [a, *ends]
+
+
+def _wedge(L, tip, wide, part=None):
+    """The ground between two lines along L: `tip` mm apart at its start, `wide` from AHEAD mm on."""
+    s = sorted({0.0, min(_size(AHEAD), L.length), L.length} | {L.project(Point(c)) for c in L.coords[1:-1]}); w = np.interp(s, [0, _size(AHEAD)], [tip, wide])
+    p = np.array([L.interpolate(t).coords[0] for t in s]); out = []
+    for a, b, u, v in zip(p[:-1], p[1:], w[:-1], w[1:]):
+        d = b - a; m = np.hypot(*d)
+        if m > 1e-6:
+            n = np.array([-d[1], d[0]]) / m; _, e, f = (a, a + n * u / 2, a - n * u / 2) if out else _ends(L, tip, part)
+            out.append(Polygon([a, e, b + n * v / 2, b - n * v / 2, f]).buffer(0))
+    out += [Point(*q).buffer(v / 2, 3) for q, v in zip(p[1:-1], w[1:-1])]
+    return unary_union(out)
+
+
+def _behind(body, e, wide, far=6.0, step=0.5):
+    """The way from the end e of a nose into its loop as far as the loop is narrower than `wide`, drawn that wide: else the anchor
+    breaks there, behind a wide weld, and leaves a stub on the part."""
+    at = np.asarray(e, float); way = [at]
+    while len(way) * step < far:
+        c = body.intersection(Point(*at).buffer(step, 16).exterior.buffer(0.02)); c = [g for g in polys(c) if len(way) < 2 or Point(*way[-2]).distance(g) > step]
+        if not c:
+            break
+        g = max(c, key=lambda g: g.area); at = np.array(g.centroid.coords[0]); way.append(at)
+        if g.area / 0.04 >= wide:
+            break
+    return LineString(way).buffer(wide / 2, 6) if len(way) > 1 else Polygon()
+
+
+def _nose(q, ring=None, wide=TWIN, tip=0.0, part=None):
+    """The stroke q to the part as two lines, there and back, with its loop in one go, from the far side: at the part the plastic flows
+    already. Started there it came out bare (print of 2026-12-31: gaps between every anchor and the part; user: two lines, a thin nose).
+    The two run out into a point at the part, so that they touch it as one line does, or stay `tip` mm apart there (user, 2026-12-31:
+    "the tip must be sharp")."""
+    L = LineString(q[:, :2]); slim = _wedge(L, tip, max(wide, tip), part)
+    if ring is not None:
+        body = Polygon(ring[:, :2]); d = q[-1, :2] - q[-2, :2]; d = d / max(np.hypot(*d), 1e-9)
+        body = body if body.is_valid else body.buffer(0)
+        slim = unary_union([body, slim, LineString([q[-1, :2] - 0.01 * d, q[-1, :2] + 0.1 * d]).buffer(max(wide, tip) / 2, 3)] + ([_behind(body, shapely.ops.nearest_points(Point(*q[-1, :2]), body)[1].coords[0], tip)] if tip > 0.02 else []))
+        fill = _size(0.1); slim = slim.buffer(fill, join_style=2, mitre_limit=10).buffer(-fill, join_style=2, mitre_limit=10)       # no barbs where the nose runs into the loop
+        if tip > 0.02:
+            e = _ends(L, tip, part); slim = slim.difference(Polygon([e[1], e[0], e[2]]))
+    slim = max(polys(slim), key=lambda g: g.area, default=None)
+    if slim is None or slim.distance(Point(*q[0, :2])) > 0.02:
+        return None
+    r = np.array(slim.exterior.coords)[:-1]
+    if ring is None:                                        # from the middle of its far end
+        k = np.hypot(*(r - q[-1, :2]).T); m = min(range(len(r)), key=lambda t: k[t] + k[(t + 1) % len(r)]); e = q[-1:, :2]
+        return np.vstack([e, np.roll(r, -m - 1, axis=0), e])
+    m = int(np.hypot(*(r - q[0, :2]).T).argmax()); r = np.roll(r, -m, axis=0)
+    return np.vstack([r, r[:1]])
+
+
+def thin(P):
+    """The share of the flow for each move of a path: where it comes back along itself closer than a line, two make about one."""
+    d = np.diff(P[:, :2], axis=0); n = np.hypot(*d.T); f = np.ones(len(d))
+    if len(P) < 4 or np.hypot(*(P[0] - P[-1])[:2]) > 0.02:
+        return f
+    m = shapely.points((P[1:, :2] + P[:-1, :2]) / 2); u = d / np.maximum(n, 1e-9)[:, None]; g = shapely.linestrings(np.stack([P[:-1, :2], P[1:, :2]], 1))
+    for k in np.flatnonzero(n > _size(TWIN) + 0.02):
+        back = (u @ u[k] < -0.7) & (n > 0.05)
+        if back.any() and (w := float(shapely.distance(g[back], m[k]).min())) < 0.3:
+            f[k] = max(0.6, (w + LW) / (2 * LW))
+    return f
+
+
+def joined(paths, near=0.1, part=None, off=None, tip=0.0, built=None):
+    """A stroke that ends on a loop and the loop in one go: no lift, no retraction between them. From the stroke's free end, but one
+    that touches the part is laid there and back: _nose, closer together beside a forbidden zone (off)."""
+    def nose(*q):
+        had = 0 if off is None else sum(LineString(t[:, :2]).intersection(off).length for t in q)
+        return next((t for w, v in ((_size(TWIN), tip), (_size(TWIN), 0.0), (_size(TWIN) / 2, 0.0), (0.03, 0.0)) if (t := _nose(*q, wide=w, tip=v, part=part)) is not None and (off is None or LineString(t).intersection(off).length < had + 0.01)), None)
+    at = lambda e: part is not None and part.distance(Point(*e[:2])) < LW / 2 and not (built is not None and built.distance(Point(*e[:2])) < 0.02)      # a nose as nosed() laid it stays
     paths = [np.asarray(q, float) for q in paths]; shut = [len(q) > 3 and np.hypot(*(q[0] - q[-1])[:2]) < 0.02 for q in paths]; used = set(); out = []
     loops = {k: LineString(q[:, :2]) for k, (q, c) in enumerate(zip(paths, shut)) if c}
     for k, q in enumerate(paths):
@@ -366,11 +580,24 @@ def joined(paths, near=0.1):
         for e in (q, q[::-1]):
             hit = next((m for m, g in loops.items() if m not in used and g.distance(Point(*e[-1, :2])) < near), None)
             if hit is not None:
-                g = loops[hit]; at = g.project(Point(*e[-1, :2])); r = paths[hit][:, :2]; L = np.r_[0, np.cumsum(np.hypot(*np.diff(r, axis=0).T))]
-                m = int(np.searchsorted(L, at)); x = np.array(g.interpolate(at).coords)
+                if at(e[0]) and (two := nose(e, paths[hit])) is not None:
+                    q = two; used.add(hit)
+                    break
+                g = loops[hit]; t = g.project(Point(*e[-1, :2])); r = paths[hit][:, :2]; L = np.r_[0, np.cumsum(np.hypot(*np.diff(r, axis=0).T))]
+                m = int(np.searchsorted(L, t)); x = np.array(g.interpolate(t).coords)
                 ring = np.vstack([x, r[m:-1], r[:m], x]); ring = ring[np.r_[True, np.hypot(*np.diff(ring, axis=0).T) > 1e-3]]
                 q = np.vstack([e[:, :2], ring[1:] if np.hypot(*(ring[0] - e[-1, :2])) < 1e-3 else ring]); used.add(hit)
                 break
+        else:                                               # all there is of an anchor on this layer
+            if (at(q[0]) or at(q[-1])) and LineString(q[:, :2]).length < MOST + LW:
+                e = q if at(q[0]) and (not at(q[-1]) or part.distance(Point(*q[0, :2])) <= part.distance(Point(*q[-1, :2]))) else q[::-1]
+                two = nose(e); q = q if two is None else two
+            elif at(q[0]) or at(q[-1]):                         # a long one comes from its far end and turns at the part
+                e = q if at(q[0]) else q[::-1]; L = LineString(e[:, :2]); others = [LineString(t[:, :2]) for m, t in enumerate(paths) if m != k and len(t) > 1]
+                for s in (MOST, 1.0, 0.8, 0.6):
+                    two = nose(np.array(shapely.ops.substring(L, 0, s).coords)); g = None if two is None else LineString(two)
+                    if g is not None and min((g.distance(t) for t in [shapely.ops.substring(L, s + LW, L.length), *others]), default=1.0) > 0.7 * LW:
+                        q = np.vstack([np.array(shapely.ops.substring(L, L.length, s).coords), two[1:]]); break
         out.append(q)
     return out + [q for k, q in enumerate(paths) if shut[k] and k not in used]
 
@@ -444,22 +671,38 @@ def ordered(paths):
     return out
 
 
-def held(paths, base):
-    """The stretches of the paths that lie on `base` (what is printed below); hops shorter than a line are bridged."""
+def held(paths, base, hop=2.0):
+    """The stretches of the paths that lie on `base` (what is printed below). A hop of up to `hop` mm from one to the next is
+    printed over: it is held at both ends, and cut there a loop comes in pieces."""
     out = []
     for P in paths:
-        L = LineString(P)
-        on = L.intersection(base)
-        if on.geom_type == "MultiLineString" and L.is_closed:       # not cut where the loop starts
-            on = linemerge(on)
+        P = np.asarray(P, float); L = LineString(P); on = L.intersection(base)
         if on.length >= L.length - LW:
             out.append(P)
             continue
-        for q in ([on] if isinstance(on, LineString) else getattr(on, "geoms", [])):
-            if isinstance(q, LineString) and q.length >= 0.3:
-                out.append(np.array(q.coords))
+        bits = [q for q in getattr(on, "geoms", [on]) if q.geom_type == "LineString" and q.length > 0.05]
+        if not bits:
+            continue
+        D = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]; end = D[-1]; runs = []
+        for q in bits:
+            c = np.array(q.coords); m = L.project(Point(*c[len(c) // 2])) if len(c) > 2 else L.project(q.interpolate(0.5, normalized=True))
+            runs.append([max(m - q.length, 0.0), min(m + q.length, end)] if L.is_simple is False else sorted((L.project(Point(*c[0])), L.project(Point(*c[-1])))))
+            if L.is_closed and not runs[-1][0] - 1e-6 <= m <= runs[-1][1] + 1e-6:      # it ends where the loop starts
+                runs[-1] = [runs[-1][1], end] if m > runs[-1][1] else [0.0, runs[-1][0]]
+        runs.sort(); got = [runs[0]]
+        for u, v in runs[1:]:
+            if u - got[-1][1] <= hop:
+                got[-1][1] = max(v, got[-1][1])
+            else:
+                got.append([u, v])
+        if L.is_closed and got[0][0] + end - got[-1][1] <= hop:
+            if len(got) == 1:
+                out.append(P)
+                continue
+            u, v = got.pop(), got.pop(0); w = [np.array(substring(L, u[0], end).coords), np.array(substring(L, 0, v[1]).coords)[1:]]
+            out.append(np.vstack(w))
+        out += [np.array(substring(L, u, v).coords) for u, v in got if v - u >= 0.3]
     return out
-
 
 
 def _no_crumbs(paths, below, ahead):
@@ -487,16 +730,45 @@ def rounded(A, P, steps=(0.5, 1.0, 1.5, 2.0), depth=0.6, clear=0.35):
             hi = z + depth * (k + 1); more = [slim[q] for q in zp[(zp > lo) & (zp <= hi + 1e-6)]]; lo = hi
             if more:
                 near = unary_union(more + ([near] if near is not None else []))
-            add = base.buffer(r, 16).buffer(-r, 16).difference(base.buffer(0.005))
+            add = unary_union([e.buffer(r, 16).buffer(-r, 16) for e in each]).difference(base.buffer(0.005))      # each on its own: two that stand near grow spurs towards each other
             if near is not None and not add.is_empty:
                 add = add.difference(near.buffer(clear))
             for q in polys(add):                # a corner, or a slit too thin to print around; not a gap filled up, not a bridge between two pieces
-                if q.area > 0.005 and sum(q.distance(e) < 0.02 for e in each) == 1 and (q.buffer(-0.2).is_empty or q.buffer(-0.3 * r).is_empty):
+                if q.area > 0.005 and sum(q.distance(e) < 0.02 for e in each) == 1 and (q.buffer(-0.2).is_empty or q.buffer(-0.3 * r).is_empty) and (r <= 1 or q.length < 16 * r or not q.buffer(-0.2).is_empty) and not _spur(q, base) and not _slit(q, base):
                     got.append(q)
         if got:
-            g = unary_union([s] + [q.buffer(0.04) for q in got]).buffer(0.2).buffer(-0.4).buffer(0.2).union(s)
+            g = unary_union([s] + [q.buffer(0.04) for q in got]).buffer(0.05).buffer(-0.25).buffer(0.2).union(s)
             out[z] = g if P.get(z) is None else g.difference(P[z].difference(s))
     return out
+
+
+def _slit(q, base, least=0.1):
+    """Whether q fills a long gap that two beads go along side by side well enough: filled where it is narrow, it would end
+    a millimetre farther on each layer, with a prop under every end. A gap is free at its ends alone, a corner along its arc."""
+    return q.length > 6 and 2 * q.area / q.length > least and q.exterior.difference(_fat(base, 0.012)).length < 0.25 * q.length
+
+
+def _spur(q, base):
+    """Whether q, grown on `base` by rounding, is no corner filled up but one side of a mouth that stays open: its free side
+    comes to a point there, in a corner it is one arc. Nor is a wall across a mouth, free on two sides, a bump on a straight
+    wall, or the end of a gap filled higher than its floor: the next layer, a hair wider there, would drop back to it."""
+    f = q.exterior.difference(_fat(base, 0.012)); f = linemerge(f) if f.geom_type == "MultiLineString" else f
+    if sum(g.length > 0.4 for g in getattr(f, "geoms", [f])) > 1:
+        return True
+    w = q.exterior.intersection(_fat(base, 0.012)); w = shapely.get_coordinates(w)
+    if q.area > 0.02 and len(w) > 1:
+        c = w - w.mean(0); n = np.linalg.svd(c, full_matrices=False)[2][-1]
+        if np.ptp(c @ n) < 0.06:
+            return True
+    for g in getattr(f, "geoms", [f]):
+        if g.geom_type == "LineString" and g.length > 0.8:
+            c = np.array(g.simplify(0.01).coords); d = np.diff(shapely.get_coordinates(shapely.line_interpolate_point(LineString(c), np.linspace(0, LineString(c).length, max(int(LineString(c).length / 0.1), 3)))), axis=0)
+            a = np.unwrap(np.arctan2(d[:, 1], d[:, 0])); k = 2
+            if len(a) > k and np.abs(a[k:] - a[:-k]).max() > np.radians(70):
+                return True
+            if abs(a[-1] - a[0]) > np.radians(125) and LineString(c).interpolate(0.5, normalized=True).distance(base) > 0.15:
+                return True
+    return False
 
 
 def props(A, P, out_in, lines=()):
@@ -507,13 +779,14 @@ def props(A, P, out_in, lines=()):
     zs = sorted(z for z, s in A.items() if s is not None); got = {}; hang = above = None; must = LineString(); along = unary_union([LineString(np.asarray(q)[:, :2]).buffer(0.5) for q in lines]) if len(lines) else Polygon(); low_z = dict(zip(zs[1:], zs[:-1]))
     for z in reversed(zs):
         sec = A[z] if P.get(z) is None else A[z].difference(P[z])
-        own = [LineString(q) for q in clip(lined(sec.intersection(out_in.buffer(LW / 2)), over_of(lines, z), out_in), out_in)]
+        loops = lambda t, part=P.get(z): nosed(t, [], part) if _core(t, part) else []           # as one_pass lays them
+        own = [LineString(q) for q in clip(lined(sec.intersection(out_in.buffer(LW / 2)), over_of(lines, z), out_in, None, loops), out_in)]
         own = unary_union(own) if own else LineString()
         if above is not None:
             low = [own.buffer(LW * 0.95)] + ([P[z].buffer(LW / 2)] if P.get(z) is not None else [])
             left = above.difference(unary_union(low)).intersection(sec.buffer(0.01))
             hang = [np.array(q.coords) for q in getattr(left, "geoms", [left]) if isinstance(q, LineString)
-                    and (q.length >= 4.0 or q.length >= 0.5 and q.intersection(along).length > 0.6 * q.length)]    # others that short grow in from their ends
+                    and (q.length >= 1.9 or q.length >= 0.5 and q.intersection(along).length > 0.6 * q.length)]    # others that short grow in from their ends
             if hang:
                 got[z] = [np.array(LineString(q).simplify(0.02).coords) for q in hang]
                 own = unary_union([own] + [LineString(q) for q in hang])
@@ -525,9 +798,26 @@ def props(A, P, out_in, lines=()):
             must = unary_union([LineString(q) for q in under]) if under else LineString()
             if under:
                 must = linemerge(must) if must.geom_type == "MultiLineString" else must
-                got.setdefault(z, []).extend(np.array(q.coords) for q in getattr(must, "geoms", [must]))
+                got.setdefault(z, []).extend(_reaching(np.array(q.coords), own, sec) for q in getattr(must, "geoms", [must]))
         above = own
     return got
+
+
+def _reaching(q, walls, sec, far=6.0):
+    """The short wall q drawn out at both ends to the walls around it: on its own inside a hollow anchor it is a column of dabs."""
+    d = q[-1] - q[0]; m = np.hypot(*d)
+    if m < 0.05 or walls.is_empty:
+        return q
+    d = d / m; ends = []
+    for e, u in ((q[0], -d), (q[-1], d)):
+        best = None
+        for t in np.radians((0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90)):
+            v = np.array([u[0] * np.cos(t) - u[1] * np.sin(t), u[0] * np.sin(t) + u[1] * np.cos(t)]); hit = LineString([e, e + v * far]).intersection(walls)
+            if not hit.is_empty and (k := Point(*e).distance(hit)) * (1 + abs(t) / 2) < (9e9 if best is None else best[0]):
+                best = (k * (1 + abs(t) / 2), e + v * max(k - LW / 2, 0))
+        ends.append(None if best is None else best[1])
+    p = np.vstack([t for t in (ends[0], q, ends[1]) if t is not None])
+    return p if LineString(p).difference(sec.buffer(0.05)).length < 0.05 else q
 
 
 def _between(q, lo, hi):
@@ -549,7 +839,11 @@ def clip(paths, region, necks=False):
     kept, it ties a loop to the part."""
     out = []
     for P in paths:
-        L = LineString(P); g = L.intersection(region); least = 0.1 if necks and L.length < 0.5 else 0.3
+        L = LineString(P)
+        if len(P) > 3 and L.is_closed and L.difference(region.buffer(0.03)).length < 0.05:       # by a hair at the point of a nose
+            out.append(np.asarray(P, float))
+            continue
+        g = L.intersection(region); least = 0.1 if necks and L.length < 0.5 else 0.3
         for q in ([g] if isinstance(g, LineString) else getattr(g, "geoms", [])):
             if isinstance(q, LineString) and q.length >= least:
                 out.append(np.array(q.coords))
@@ -897,7 +1191,7 @@ def _arc(x, y, nx, ny, v, cw):
     return np.column_stack([cx + r * np.cos(t), cy + r * np.sin(t)])
 
 
-def brim_paths(F, busy, part, w, gap):
+def brim_paths(F, busy, part, w, gap, keep=None, laid=None):
     """Rings around the anchor footprint F (layer 1) out to w, close by it and by each other, so that they fuse and the brim
     holds the anchor down (user, 2026-12-31); gap: mm to leave there instead. A line's width at least from the part's first layer (squashed onto the bed they bake together:
     user, 2026-12-31), bead centres where the bed is free;
@@ -909,13 +1203,23 @@ def brim_paths(F, busy, part, w, gap):
     if part is not None and not part.is_empty:
         free = free.difference(part.buffer(max(gap, LW) + LW / 2, 8))
     if busy is not None and not busy.is_empty:
-        free = free.difference(busy.buffer(step - LW / 2, 4))
+        free = free.difference(busy.buffer(step - LW / 2 - 0.01, 4))
     out = []
     for k in range(1, int(round(w / step)) + 1):
         for q in polys(F.buffer(gap + step * k - LW / 2, 8)):
             for c in [q.exterior] + list(q.interiors):
                 out.append(np.array(c.coords))
-    return clip(out, free)
+    out = clip(out, free)
+    if gap > 0:
+        return out
+    # slots too narrow for one more ring get a line along each: between the beads laid, also inside the footprint
+    own = unary_union(([F] if laid is None else [LineString(q).buffer(LW / 2, 4) for q in laid if len(q) > 1]) + [LineString(q).buffer(LW / 2, 4) for q in out])
+    slots = own.buffer(0.3, 8).buffer(-0.3, 8).difference(own if busy is None else own.union(busy.difference(F))).buffer(-0.14)
+    if part is not None and not part.is_empty:
+        slots = slots.difference(part.buffer(1.5 * LW, 8))
+    if keep is not None and not keep.is_empty:                                   # a forbidden zone stays clear of the bead itself
+        slots = slots.difference(keep.buffer(LW / 2, 4))
+    return out + [np.array(t) for g in polys(slots) if g.length > 2.5 for t in _strokes(g) if np.hypot(*(t[1] - t[0])) >= 1.0]
 
 
 _START = re.compile(r"^(; start printing object, unique label id:\s*(\S+)|EXCLUDE_OBJECT_START NAME=(\S+)|M486 S(\d+))")
@@ -1034,10 +1338,10 @@ def block(z, paths, epm, first, st, cfg, tags, back):
                   f"G1 E{R:.5f} F{F_RETRACT}", *tags, f"G1 F{f}"]
         else:
             g += [f"G1 X{P[0, 0]:.3f} Y{P[0, 1]:.3f} F{cfg['travel']:g}", f"G1 F{f}"]
-        for a, b in zip(P[:-1], P[1:]):
+        for a, b, w in zip(P[:-1], P[1:], thin(P)):
             L = float(np.hypot(*(b - a)))
             if L > 1e-4:
-                g.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{L * epm:.5f}")
+                g.append(f"G1 X{b[0]:.3f} Y{b[1]:.3f} E{L * epm * w:.5f}")
         if hop(k + 1):
             g.append(f"G1 E-{R:.5f} F{F_RETRACT}")
     g += [f"G1 Z{zt:.3f} F{F_Z}", f"G1 X{st['x']:.3f} Y{st['y']:.3f} F{cfg['travel']:g}", f"G1 Z{st['z']:.3f} F{F_Z}"]
@@ -1057,7 +1361,7 @@ class Cancelled(Exception):
     pass
 
 
-def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None, dash=None, interface=0.0, dash_edges=True, dash_feet=True):
+def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None, dash=None, interface=0.0, dash_edges=True, dash_feet=True, one_line=False, width=-1.0):
     """Write the anchors into the G-code lines (list of str, no newlines) of a sliced plate.
 
     items: one per sliced object, dict(part, body, lines[, ref, index, name]): the part and the
@@ -1081,6 +1385,8 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     interface: mm, width of the weld printed with the slicer's support interface filament (it holds less than the part's
     own, so the weld is wider and has no dashes) on the layers where the slicer has it loaded for this object; no change
     of filament is added. 0 = the weld is printed with the part's filament.
+
+    width: mm, how wide an anchor touches the part under a steep edge, -1 = one line of the slicer; one to two lines wide.
 
     Returns (new lines, stats dict)."""
     global LW
@@ -1401,8 +1707,10 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         sec = translate(sec, sh[0], sh[1])
         ps = g["P"].get(z)
         ps = translate(ps, sh[0], sh[1]) if ps is not None else None
-        out_ = translate(unary_union([g["out"]] + [q for q, _ in g["far"]]) if g["far"] else g["out"], sh[0], sh[1])
-        out_in = out_.buffer(-LW / 2 + 0.01, join_style=2)
+        if "shade" not in g:                 # where an anchor that stands out meets the outline there is a notch: it cut the loop open
+            g["shade"] = unary_union([g["out"]] + [q for q, _ in g["far"]]).buffer(0.6, 8).buffer(-0.6, 8).union(g["out"]) if g["far"] else g["out"]
+            g["shade_in"] = g["shade"].buffer(-LW / 2 + 0.01, join_style=2)
+        out_, out_in = (translate(g[k], sh[0], sh[1]) for k in ("shade", "shade_in"))
         first = z <= z1 + 1e-6
         if ps is not None:
             sec = sec.difference(ps.buffer(LW) if first else ps)          # on the bed a line's width off, as its brim
@@ -1461,7 +1769,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             deep = [np.c_[c[:, :2], np.full(len(c), float(q[:, 2].max()) - z)] for q in map(np.asarray, g["lines"]) if len(c := contacts([q + sh], z, g["h"][z]))]
             space = unary_union([free, tip if barred is None else tip.difference(barred)])
             grow = unary_union([whole_.buffer(0.02), space.difference(taken(n, lab, sh)[1])])           # a stroke is not made longer into another object
-            paths = clip(one_pass(whole_, cp, out_in, free, space=grow, deep=np.vstack(deep) if deep else None, below=under.get((n, lab)), spots=[contacts([q + sh], z, g["h"][z]) for q in g["lines"]], part=ps, cut=no or None, away=away,
+            paths = clip(one_pass(whole_, cp, out_in, free, space=grow, tip=min(max(width - LW, 0.0), LW), one=one_line, deep=np.vstack(deep) if deep else None, below=under.get((n, lab)), spots=[contacts([q + sh], z, g["h"][z]) for q in g["lines"]], part=ps, cut=no or None, away=away,
                                   soon=[q[0, :2] + sh[:2] for q in rising if z < q[0, 2] <= z + 1.5], barred=barred, over=over_of([q + sh for q in g["lines"]], z)), space, necks=True)
         else:
             paths = clip(paths_for(sec, first, out_in, free) if first or si else lined(sec, over_of([q + sh for q in g["lines"]], z), out_in, free) if ps is None else
@@ -1469,9 +1777,13 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         if not first and not g["stands"]:
             if "props" not in g:
                 g["props"] = props(g["A"], g["P"], unary_union([g["out"]] + [q for q, _ in g["far"]]).buffer(-LW / 2 + 0.01, join_style=2), g["lines"])
-            paths += clip([q + sh[:2] for q in g["props"].get(z, ())], sec.buffer(0.01) if barred is None else sec.buffer(0.01).difference(barred))
+            walls_ = unary_union([LineString(q).buffer(0.6 * LW, 4) for q in paths]) if paths else Polygon()
+            more = clip([q + sh[:2] for q in g["props"].get(z, ())], sec.buffer(0.01) if barred is None else sec.buffer(0.01).difference(barred))
+            more = [LineString(q).difference(walls_) for q in more]
+            paths += [np.array(t.coords) for q in more for t in getattr(q, "geoms", [q]) if t.length >= 0.3]      # not once more over a wall that is there
         if not first:                    # what starts on nothing is not printed: a weld ahead of its anchor, a ring inside a hollow one
             base = [q for q in (under.get((n, lab)), translate(pl, sh[0], sh[1]) if pl is not None else None) if q is not None]
+            built = [LineString(q) for q in paths if len(q) > 3 and np.hypot(*(q[0] - q[-1])[:2]) < 0.02]; built = unary_union(built) if built else None
             if over.get((n, lab)) is not None:       # from dash to dash of a foot
                 base.append(over[(n, lab)])
             base = unary_union(base).buffer(LW / 4 if zl is not None and zl > z1 + 1e-6 else LW / 2 + 0.01) if base else Polygon()      # the first layer keeps off the part
@@ -1494,7 +1806,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
             stats["bare_at"] += [(round(float(x), 2), round(float(y), 2), z) for x, y in own[~on]]
         soft_paths = held(clip(solid_paths(top, out_in, free), out_in), base) if top is not None else []
         if not first:
-            paths = joined(paths)
+            paths = joined(paths, part=None if one_line else ps, off=barred, tip=min(max(width - LW, 0.0), LW), built=built)
         if dash:
             paths = ordered(paths)
         beads_ = [LineString(P).buffer(LW / 2, 4) for P in paths + soft_paths]
@@ -1526,8 +1838,9 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
                 forbid[n] = items[n]["no"].slices([(0.0, z1)])[0]
             if forbid[n] is not None:
                 busy = unary_union([busy, translate(forbid[n], *sh[:2])] if busy is not None else [translate(forbid[n], *sh[:2])])
-    for i, z, n, lab, st, paths, sec, ps, _ in feet:
-        bp = brim_paths(sec, busy, ps, bw, bgap) if bw else []
+    clear = unary_union([translate(forbid[n], *sh[:2]) for n, _, sh in room if forbid.get(n) is not None]) if forbid else None
+    for i, z, n, lab, st, paths, sec, ps, laid in feet:       # round what is laid: a bead comes out of the section by a hair, and a ring cut there leaves a slot
+        bp = brim_paths(laid, busy, ps, bw, bgap, clear, [np.asarray(q)[:, :2] for q in paths]) if bw else []
         if bp:
             busy = unary_union([busy] + [LineString(P).buffer(LW / 2, 4) for P in bp])
         nb = sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in bp)

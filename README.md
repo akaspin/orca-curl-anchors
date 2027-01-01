@@ -64,6 +64,8 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 | Weld length | -1 | with gaps only: the welded stretches between them, worked out too; any other number multiplies them |
 | Dashes at the edges | off | with gaps only: off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes; on = all of them do |
 | Dashes at the foot | off | with gaps only, for an anchor that stands on the part, not on the bed: off = its foot is welded whole; on = the foot comes in dashes too, so the anchor breaks off at both ends |
+| Weld width | -1 | under steep edges: how wide the nose of an anchor is where it touches the part, in mm. -1 = one line of the slicer, 0.42 mm with a 0.4 mm nozzle; wider holds more and leaves more of a scar. Never less than one line or more than two |
+| One-line welds | off | under steep edges: off = the nose of an anchor is two lines, there and back; on = a single line, shorter, that comes off easier, often by itself as the part cools |
 | Interface weld width | 0 mm | the weld is printed with the support interface filament and is this wide; 0 = with the filament of the part |
 | Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
 | Anchor brim gap | 0 mm | gap between that brim and the anchor; 0 = fused to it. To the part the brim always keeps a line's width; the part's own brim is cut 0.1 mm off the anchor |
@@ -95,15 +97,16 @@ An edge is asked for when at least half of it lies in the enforcer.
 
 On a face steeper than 55° there are no ties across it. The edge between two such faces that both widen upwards still curls: it
 gets an anchor when it starts within 3 mm of the bed, is 5 mm long or more and rises at 70° or less.
+A straight edge that rises at less than 45° and is 5 mm long or more gets one wherever it starts.
 
 ## How firmly an anchor holds
 
-An anchor is welded to the part along its line, in the part's own plastic, by a single line of plastic. It goes straight down in the shade of the
+An anchor is welded to the part along its line, in the part's own plastic, by a thin nose. It goes straight down in the shade of the
 part, at 60° or more to the faces beside it where there is room for that. Where there is not, it leans out from under the part, a few millimetres at the
 most and never flatter than 30° to a face: a sheet of plastic that lies along a face bakes onto it and does not come off. A bent anchor is the last
 resort. An edge with no room for any of these gets no anchor, and the message after slicing counts it.
 
-One line touches the part, a quarter of a millimetre long; right behind it the anchor is a loop, two lines wide, that runs out into a sharp point at that neck and is laid in one go with it. So it breaks off at the part and holds everywhere else.
+Under a steep edge the anchor is a loop that runs out into a nose a quarter of a millimetre long, square to the face of the part. The nose is two lines that run out into a sharp point at the part: the nozzle starts at the far side of the loop, goes to the part and comes back, so the plastic flows already where it has to weld, and the weld is still only one line wide. With **Weld width** above that the two lines stay apart at the part. The sizes are for a 0.4 mm nozzle and grow with the line width. With **One-line welds** on the nose is a single line, 0.15 mm long, and the nozzle starts at the part: it held the edges of a print in ABS to the end and came off by itself while the part cooled.
 
 On the bed the anchor and its brim keep at least a line's width away from the part, while the brim itself is fused to the anchor.
 

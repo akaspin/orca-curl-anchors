@@ -215,7 +215,9 @@ def test_a_weld_line_inside_anchors_grown_together_has_a_wall_under_it():
     line = np.array([[3.0, 10.0, 2.0], [17.0, 10.0, 3.0]]); A_ = {z: big for z in zs}
     assert G.props(A_, {}, big.buffer(1)) == {}
     got = G.props(A_, {}, big.buffer(1), [line])
-    assert min(got) == 0.2 and sum(G.LineString(q).length for q in got[0.2]) == pytest.approx(14, abs=0.5)
+    wall = G.unary_union([G.LineString(q) for q in got[0.2]])                                   # under all of it, and on to the walls beside
+    assert min(got) == 0.2 and G.LineString(line[:, :2]).difference(wall.buffer(0.05)).length < 0.5
+    assert all(min(abs(x), abs(20 - x)) < 1.0 for x in (wall.bounds[0], wall.bounds[2]))
     assert all(abs(np.asarray(q)[:, 1] - 10).max() < 0.05 for v in got.values() for q in v)
 
 
@@ -383,7 +385,7 @@ def test_a_tall_anchor_is_stiff_enough_for_the_nozzle(h, monkeypatch):
     assert stiff and np.median(stiff) <= 1.0 and max(stiff) <= 3.0 and i["limp"] == 0
     monkeypatch.setitem(A.P, "bend", 0)
     bare, _, _ = _give(_tall(h, long=16))
-    assert max(bare) > 4 * max(stiff)
+    assert max(bare) > 2.5 * max(stiff) and np.median(bare) > 2.0          # the fins are what does it (bare: 4.2 before the curtain, 2.8 since)
 
 
 def test_fins_keep_off_the_part_and_inside_its_outline():

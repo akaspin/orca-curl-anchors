@@ -43,7 +43,8 @@ def hangs(n1, n2, d):
     return abs(d[2]) < 0.5 * np.linalg.norm(d) and a * b < -1e-4 and n1[2] * abs(b) + n2[2] * abs(a) < -1e-3
 
 
-CORNER = dict(steep=70.0, base=3.0, out=1.5, length=5.0)
+FREE = dict(rise=45.0, length=5.0)
+CORNER = dict(steep=70.0, base=3.0, out=1.5, length=5.0, flat=45.0, high=8.0)
 
 
 def _corners(P, geo, lifts, z=CORNER):
@@ -51,6 +52,8 @@ def _corners(P, geo, lifts, z=CORNER):
     degrees, gets `out` mm out in plan and is `length` mm long. The shrink model (2026-12-31, bodies that widen upwards): such an edge lifts
     0.17 mm at 45 degrees and 0.11 at 70, over the 0.085 that asks for an anchor, though no layer hangs there for the
     slicer; the middle of the faces beside it lifts 0.05-0.07 and needs none.
+    One flatter than `flat` degrees lifts as much from higher up: `high` mm (head 15, 2027-01-01: two edges at 42 degrees that
+    start at 3.8 and 4.2 mm had none, the ring beside them kept them out of the overhangs).
     Where the overhang (`lifts`, by segment) already marks half of the edge, it stays as marked."""
     n = len(geo); ok = [False] * n; i = 0
     while i < n:
@@ -59,7 +62,8 @@ def _corners(P, geo, lifts, z=CORNER):
             j += 1
         if j > i:
             lo, hi = sorted((P[i], P[j]), key=lambda q: q[2]); d = np.linalg.norm((hi - lo)[:2])
-            if lo[2] <= z["base"] and d >= z["out"] and np.linalg.norm(hi - lo) >= z["length"] and 2 * sum(map(bool, lifts[i:j])) < j - i and np.degrees(np.arctan2(hi[2] - lo[2], d)) <= z["steep"]:
+            rise = np.degrees(np.arctan2(hi[2] - lo[2], d))
+            if lo[2] <= (z["high"] if rise <= z["flat"] else z["base"]) and d >= z["out"] and np.linalg.norm(hi - lo) >= z["length"] and 2 * sum(map(bool, lifts[i:j])) < j - i and rise <= z["steep"]:
                 ok[i:j] = [True] * (j - i)
         i = j + 1
     return ok
@@ -104,10 +108,14 @@ def seams(mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0,
                     j += 1
                 pts = P[i:j + 2]
                 lo, hi = pts[pts[:, 2].argmin()], pts[pts[:, 2].argmax()]
-                if np.degrees(np.arctan2(hi[2] - lo[2], np.linalg.norm((hi - lo)[:2]) + 1e-9)) >= flat_deg:
+                rise = np.degrees(np.arctan2(hi[2] - lo[2], np.linalg.norm((hi - lo)[:2]) + 1e-9)); run = np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
+                # a straight edge flatter than 45 deg curls up from its free end wherever it starts, in the air beside a wall too
+                # (the prow of projects/anchor-check, 2027-01-01: one of its two mirrored edges was held, by a hair's breadth)
+                free = rise < FREE["rise"] and run >= FREE["length"] and np.linalg.norm(hi - lo) > 0.99 * run
+                if rise >= flat_deg:
                     # a vertical always starts at the base: the bed or material going down to it. A rounded
                     # underside that hangs (its bottom is near-horizontal) is a ledge: the anchor stands on the bed
-                    if lo[2] > zbed + 0.5 and not any(under[i:j + 1]) and not (np.linalg.norm(ends - lo, axis=1) < 0.1).any() and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
+                    if lo[2] > zbed + 0.5 and not free and not any(under[i:j + 1]) and not (np.linalg.norm(ends - lo, axis=1) < 0.1).any() and not mesh.contains(lo + np.array([[dx, dy, -0.3] for dx in (-0.5, 0, 0.5) for dy in (-0.5, 0, 0.5)])).any():
                         i = j + 1; continue
                     if hi[2] - lo[2] < min_h + 0.05:  # 1 mm and lower: too low
                         i = j + 1; continue  # too low an anchor: none

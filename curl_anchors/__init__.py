@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.5.3"
+# version = "0.5.4"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -103,6 +103,8 @@ _DEFAULTS = {"enabled": True,
              "weld_dash": -1.0,       # factor on the welded stretches between them, -1 = as worked out
              "weld_edges": False,     # dashes on the anchors along the edges too; False = only on those between them
              "weld_feet": False,      # dashes under the anchors that stand on the part
+             "weld_width": -1.0,      # mm, how wide the nose of an anchor is where it touches the part: -1 = one line, by the nozzle; two at the most
+             "weld_one_line": False,  # the nose of an anchor at the part: False = two lines, there and back; True = one, shorter, breaks off easier
              "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
              "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
              "brim_gap": 0.0}         # mm between that brim and the anchor, 0 = fused; to the part a line's width at least
@@ -160,6 +162,12 @@ _CONFIG_UI = """
 <div class="row"><label for="weld_feet">Dashes at the foot</label>
   <span><input type="checkbox" id="weld_feet"></span>
   <span class="hint">an anchor that stands on the part, not on the bed: on = its foot comes in dashes too, so that it breaks off at both ends; off = the foot is welded whole</span></div>
+<div class="row"><label for="weld_width">Weld width</label>
+  <span><input type="number" id="weld_width" min="-1" max="2" step="0.1"><span class="unit">mm</span></span>
+  <span class="hint">how wide the nose of an anchor is where it touches the part, under steep edges: wider holds more and leaves more of a scar. -1 = one line of the slicer, about 0.4 mm with a 0.4 mm nozzle; never less than one line or more than two</span></div>
+<div class="row"><label for="weld_one_line">One-line welds</label>
+  <span><input type="checkbox" id="weld_one_line"></span>
+  <span class="hint">under steep edges an anchor touches the part with a thin nose: off = two lines, there and back, which hold more; on = a single line, very short, which comes off easier, often by itself as the part cools</span></div>
 <div class="row"><label for="weld_interface">Interface weld width</label>
   <span><input type="number" id="weld_interface" min="0" max="3" step="0.1"><span class="unit">mm</span></span>
   <span class="hint">the weld is printed with the filament set as Support interface filament, wider and without gaps, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>
@@ -180,8 +188,8 @@ _CONFIG_UI = """
   var KEYS = Object.keys(DEF), saved = {};
   function read() {
     var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked,
-              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked, rev: 2 };
-    ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_interface", "brim_width", "brim_gap"].forEach(function (k) {
+              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked, weld_one_line: $("weld_one_line").checked, rev: 2 };
+    ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_width", "weld_interface", "brim_width", "brim_gap"].forEach(function (k) {
       var v = parseFloat($(k).value);
       c[k] = isFinite(v) && (v >= 0 || (v === -1 && $(k).min === "-1")) ? v : DEF[k];
     });
@@ -227,6 +235,8 @@ _CONFIG_UI = """
     $("weld_dash").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
     $("weld_edges").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
     $("weld_feet").disabled = ro || !$("enabled").checked || !$("on_part").checked || read().weld_gap === 0;
+    $("weld_one_line").disabled = ro || !$("enabled").checked;
+    $("weld_width").disabled = ro || !$("enabled").checked || $("weld_one_line").checked;
     $("weld_interface").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
     $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
@@ -240,10 +250,12 @@ _CONFIG_UI = """
     $("replace_supports").checked = c.replace_supports !== false;
     $("weld_edges").checked = c.weld_edges !== false;
     $("weld_feet").checked = c.weld_feet !== false;
+    $("weld_one_line").checked = c.weld_one_line === true;
     $("min_shrink").value = c.min_shrink;
     $("spacing").value = c.spacing;
     $("weld_gap").value = c.weld_gap;
     $("weld_dash").value = c.weld_dash;
+    $("weld_width").value = c.weld_width;
     $("weld_interface").value = c.weld_interface;
     $("brim_width").value = c.brim_width;
     $("brim_gap").value = c.brim_gap === 0.1 && !(c.rev >= 2) ? 0 : c.brim_gap;       // the default of 0.5.1 and older, which saved no rev
@@ -955,7 +967,7 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         msg = []
         out, st = G.anchor_gcode(text.splitlines(), items, log=msg.append,
                                  brim=(cfg["brim_width"], cfg["brim_gap"]), progress=note,
-                                 dash=_weld(cfg), dash_edges=bool(cfg["weld_edges"]), dash_feet=bool(cfg["weld_feet"]),
+                                 dash=_weld(cfg), dash_edges=bool(cfg["weld_edges"]), dash_feet=bool(cfg["weld_feet"]), one_line=bool(cfg["weld_one_line"]), width=cfg["weld_width"],
                                  interface=cfg["weld_interface"])
         if st.get("blocks"):
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:

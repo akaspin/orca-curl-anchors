@@ -30,6 +30,7 @@ P = dict(
     plate_add=1.2,
     plate_angle=12.0,
     smooth_iter=100,    # organic smoothing: laplacian in XY, 0.5, <= 0.2 mm per iteration (TreeSupport3D.cpp:3946)
+    wall=0.47,          # half width an anchor has at the least, but for the first half millimetre: there and back with one line
     draw_step=0.4,      # spacing of drawn drops along the line, mm
     shelf=1.5,          # an overhang narrower than this gets no anchors, mm (overhangs.SHELF)
     min_h=1.0,          # no tip lower than this, mm
@@ -642,7 +643,7 @@ def stand(mesh, line, p=P, out=None, feet=None):
     for r in runs:
         if len(r) < 2:
             continue
-        F = np.array([fits[i] for i in r]); T = tf[r]
+        T = tf[r]; F = even_stands(mesh, out, at_(T), T, np.array([fits[i] for i in r]), _tangents(at_(tf))[r], p)
         td = np.linspace(T[0], T[-1], max(2, int(np.ceil((T[-1] - T[0]) / p["draw_step"])) + 1))
         x, y, z0, nz, R = (np.interp(td, T, F[:, k]) for k in range(5)); tips = at_(td); rf = p["foot_r"]
         if feet is not None:
@@ -678,20 +679,45 @@ def beside(line, others, near=P["row"]):
     return got
 
 
-def even_feet(mesh, out, tips, T, C, R, p=P, turns=40, along=None):
-    """The fitted drops of one line smoothed along it, as organic supports smooth their branches (smooth()): fitted one by
-    one they step in and out, and the wall goes in waves. A place moves only as far as it stays clear of the part, inside
-    its outline and no flatter than max_side."""
+def _eased(X, T, ok, turns=60, rounds=8):
+    """Points fitted one by one along a line (X: a row each, at T along it), smoothed as organic supports smooth their branches
+    (organic_smooth_branches_avoid_collisions): every point goes toward the middle of its neighbours on its own, as far as
+    ok(all of them) lets that one go. Where one cannot go further it stays and the others are laid out between such points;
+    one that has no room must not leave the whole line rough."""
+    n = len(T); X = np.asarray(X, float).copy()
+    if n < 3:
+        return X
+    w = 1 / np.maximum(np.diff(T), 1e-6); a = (w[:-1] / (w[:-1] + w[1:]))[:, None]
+    still = np.zeros(n, bool)
+    for _ in range(rounds):
+        Y = X.copy()
+        for _ in range(turns):
+            Z = 0.5 * Y + 0.5 * np.vstack([Y[1], a * Y[:-2] + (1 - a) * Y[2:], Y[-2]])
+            Y = np.where(still[:, None], Y, Z)
+        good = ok(Y) | still
+        if good.all():
+            return Y
+        best = np.where(good[:, None], Y, X); left = ~good
+        for part in (0.6, 0.3):
+            Z = X + part * (Y - X); k = left & ok(np.where(left[:, None], Z, best))
+            best[k] = Z[k]; left &= ~k
+        X = best; still |= ~good
+    return X
+
+
+def _least(r):
+    """Each with its neighbours' smallest: a radius that sticks out between two smaller ones only makes the wall wave."""
+    return np.minimum(r, np.minimum(np.r_[r[1:], np.inf], np.r_[np.inf, r[:-1]]))
+
+
+def even_feet(mesh, out, tips, T, C, R, p=P, along=None):
+    """The fitted drops of one line smoothed along it: fitted one by one they step in and out, and the wall goes in waves. A
+    place moves only as far as it stays clear of the part, inside its outline and no flatter than max_side."""
     import shapely
     n = len(T)
     if n < 3:
         return C, R
-    X = np.column_stack([C - tips[:, :2], R]); low = np.minimum(X[:, 2], np.minimum(np.r_[X[1:, 2], np.inf], np.r_[np.inf, X[:-1, 2]]))
-    Y = np.column_stack([X[:, :2], low])
-    w = np.diff(T); w = 1 / np.maximum(w, 1e-6)
-    for _ in range(turns):
-        Y[1:-1] = 0.5 * Y[1:-1] + 0.5 * (Y[:-2] * w[:-1, None] + Y[2:] * w[1:, None]) / (w[:-1] + w[1:])[:, None]
-    ts = np.linspace(0, 1, 24); r0 = p["tip_r"]
+    X = np.column_stack([C - tips[:, :2], R]); ts = np.linspace(0, 1, 24); r0 = p["tip_r"]
 
     def clear(X):
         c = tips[:, :2] + X[:, :2]; ends = np.column_stack([c, np.zeros(n)])
@@ -699,40 +725,158 @@ def even_feet(mesh, out, tips, T, C, R, p=P, turns=40, along=None):
         far = np.linalg.norm(ax - tips[:, None], axis=2) - rr > p["free"]
         sd = -tri_tree.signed_distance(mesh, ax.reshape(-1, 3)).reshape(n, -1) - rr
         gap = np.where(far, sd, np.inf).min(1)
-        past = np.array([shapely.points(q).buffer(max(r, 0.05)).difference(out).area for q, r in zip(c, X[:, 2])])
+        past = shapely.area(shapely.difference(shapely.buffer(shapely.points(c), np.maximum(X[:, 2], 0.05)), out))
         side = np.degrees(np.arctan2(np.linalg.norm(X[:, :2], axis=1) + X[:, 2] - r0, tips[:, 2]))
         if along is None:
             return gap, past, side, np.full(n, 90.0)
         d = ends - tips; l = np.linalg.norm(d, axis=1)
-        wide = [_opens(mesh, tips[i], along[i], d[i:i + 1] / l[i])[0] for i in range(n)] - np.degrees(np.arctan((X[:, 2] - r0) / l))
+        wide = np.array([_opens(mesh, tips[i], along[i], d[i:i + 1] / l[i])[0] for i in range(n)]) - np.degrees(np.arctan((X[:, 2] - r0) / l))
         return gap, past, side, wide
-    g0, p0, _, w0 = clear(X)
-    for part in (1.0, 0.6, 0.3):
-        Z = X + part * (Y - X); g, q, side, wide = clear(Z)
-        ok = (g >= np.minimum(g0, min(p["gap_steps"])) - 1e-6) & (q <= p0 + 0.02) & (side <= p["max_side"] + 1e-6) & (wide >= w0 - 5)
-        if ok.all():
-            return tips[:, :2] + Z[:, :2], Z[:, 2]
-    return C, R
+    g0, p0, s0, w0 = clear(X); least = min(p["gap_steps"])
+
+    def ok(X):
+        g, q, side, wide = clear(X)
+        return (g >= np.minimum(g0, least) - 1e-6) & (q <= p0 + 0.02) & (side <= np.maximum(s0, p["max_side"]) + 1e-6) & (wide >= w0 - 5)
+    X = _eased(np.column_stack([X[:, :2], _least(X[:, 2])]), T, ok)
+    return tips[:, :2] + X[:, :2], X[:, 2]
 
 
-def even_necks(mesh, tips, ways, K, p=P, turns=20):
+def even_necks(mesh, tips, ways, K, p=P):
     """The ends of the necks smoothed along the line, where they stay as open to the part as they were, or nearly."""
     n = len(K)
     if n < 3:
         return K
-    X = K - tips; Y = X.copy()
-    for _ in range(turns):
-        Y[1:-1, :2] = 0.5 * Y[1:-1, :2] + 0.25 * (Y[:-2, :2] + Y[2:, :2])
+    X = K - tips
 
     def wide(X):
         d = X / np.linalg.norm(X, axis=1)[:, None]
         return np.array([_opens(mesh, tips[i], ways[i], d[i:i + 1])[0] for i in range(n)])
-    w0 = wide(X); need = p["tip_r"] + p["neck_grow"] * -X[:, 2] + p["gap_steps"][-1]
-    for part in (1.0, 0.6, 0.3):
-        Z = X + part * (Y - X)
-        if (wide(Z) >= w0 - 6).all() and (-tri_tree.signed_distance(mesh, tips + Z) >= need - 1e-6).all():
-            return tips + Z
-    return K
+    w0 = wide(X); need = p["tip_r"] + p["neck_grow"] * -X[:, 2] + p["gap_steps"][-1]; Z = X[:, 2:]
+    ok = lambda q: (wide(np.column_stack([q, Z])) >= w0 - 6) & (-tri_tree.signed_distance(mesh, tips + np.column_stack([q, Z])) >= need - 1e-6)
+    T = np.r_[0, np.cumsum(np.linalg.norm(np.diff(tips, axis=0), axis=1))]
+    return tips + np.column_stack([_eased(X[:, :2], T, ok), Z])
+
+
+def even_stands(mesh, out, tips, T, F, ways, p=P):
+    """The feet of the anchors on the part (fit_foot: x, y, height, normal z, half width half way up), smoothed the same way.
+    The height of the surface is taken anew under each foot that has moved."""
+    import shapely
+    n = len(F)
+    if n < 3:
+        return F
+    k = 10; u = np.linspace(0, 1, k); r0, rf = p["tip_r"], p["foot_r"]; got = {}
+
+    def at(X):
+        key = X.tobytes()
+        if key not in got:
+            c = tips[:, :2] + X[:, :2]; z0, nz = _below(mesh, np.column_stack([c, tips[:, 2] - 0.05])); got[key] = (c, z0, nz)
+        return got[key]
+
+    def look(X):
+        c, z0, nz = at(X); R = X[:, 2]; fine = np.isfinite(z0) & (nz >= STAND["flat"]); z0 = np.where(fine, z0, 0.0); nz = np.where(fine, nz, 1.0)
+        h = tips[:, 2] - z0; mid = np.column_stack([c, z0 + h / 2])
+        up = tips[:, None] + (mid - tips)[:, None] * u[None, :, None]; dn = mid[:, None] + (np.column_stack([c, z0]) - mid)[:, None] * u[None, :, None]
+        sd = -tri_tree.signed_distance(mesh, np.concatenate([up, dn], 1).reshape(-1, 3)).reshape(n, 2 * k)
+        ru = r0 + (R - r0)[:, None] * u; rd = R[:, None] + (rf - R)[:, None] * u
+        clear = np.where(np.linalg.norm(up - tips[:, None], axis=2) - ru > p["free"], sd[:, :k] - ru, np.inf).min(1)
+        clear = np.minimum(clear, np.where(dn[:, :, 2] - z0[:, None] > rd / nz[:, None] + p["free"], sd[:, k:] - rd, np.inf).min(1))
+        past = shapely.area(shapely.difference(shapely.buffer(shapely.points(c), np.maximum(R, rf)), out))
+        d = np.column_stack([X[:, :2], -h / 2]); l = np.linalg.norm(d, axis=1)
+        wide = np.array([_opens(mesh, tips[i], ways[i], d[i:i + 1] / l[i], (min(1.0, 0.4 * h[i]), min(2.0, 0.4 * h[i])))[0] for i in range(n)])
+        return np.where(fine, clear, -np.inf), past, wide, np.linalg.norm(X[:, :2], axis=1) / np.maximum(h, 1e-6)
+    X0 = np.column_stack([F[:, :2] - tips[:, :2], F[:, 4]]); c0, p0, w0, l0 = look(X0); lean = np.tan(np.radians(STAND["lean"]))
+
+    def ok(X):
+        c, q, wide, l = look(X); z = at(X)[1]; stepped = np.abs(z - F[:, 2]) > 0.3 + np.hypot(*(X - X0)[:, :2].T)     # over the edge of what is below
+        return (c >= np.minimum(c0, p["gap_steps"][-1]) - 1e-6) & (q <= p0 + 0.02) & (wide >= w0 - 5) & (l <= np.maximum(l0, lean) + 1e-6) & ~stepped
+    X = _eased(np.column_stack([X0[:, :2], np.maximum(_least(X0[:, 2]), rf)]), T, ok); c, z0, nz = at(X)
+    return np.column_stack([c, z0, nz, X[:, 2]])
+
+
+KNOTS = np.linspace(0.0, 1.0, 9) ** 1.4          # of the way down, where a curtain may bend: closer together at the weld
+
+
+def _run(T, v, up=None, turns=12, slope=0.3):
+    """Widths along the line without waves: no wider than `slope` per mm more than any other place, then smoothed below that."""
+    T = np.asarray(T, float); v = np.asarray(v, float); d = np.abs(T[:, None] - T[None]) * slope
+    low = (v[None] + d[..., None] if v.ndim > 1 else v[None] + d).min(1); out = low.copy()
+    for _ in range(turns if len(T) > 2 else 0):
+        out = np.minimum(low, 0.5 * out + 0.25 * (np.concatenate([out[1:2], out[:-1]]) + np.concatenate([out[1:], out[-2:-1]])))
+    return out
+
+
+def curtain(mesh, out, tips, T, D, R, past, p=P):
+    """_hang from two starts: one lean for the whole line, the middle one of those fitted (under an edge alike on both sides
+    they go now left, now right), and each place as it was fitted. The first one wherever it finds as much room."""
+    best = None
+    for start in (np.repeat(np.median(D, 0)[None], len(T), 0), D):
+        got = _hang(mesh, out, tips, T, start, R, past, p)
+        if best is None or got[2] < best[2] - 0.05 * len(T):
+            best = got
+        if best[2] <= 0.02 * len(T):
+            break
+    return best[:2]
+
+
+def _hang(mesh, out, tips, T, D, R, past, p=P, turns=90):
+    """An anchor as a curtain that hangs from its line: at every place T of the line and every depth KNOTS of the way to the
+    bed an offset from the plumb line and a half width. It starts as the anchors fitted one by one (D: offsets, R: half width
+    at the bed) and is drawn out smooth both along the line and on its way down, as organic supports do with their branches:
+    every point goes toward the middle of its neighbours, is pushed off the part where it comes too near, leans no more than
+    `angle`, and stays within the outline but for `past` mm, place by place. The weld does not move: it is the line itself.
+    Returns (offsets, half widths, mm in all it lacks to stand clear)."""
+    import shapely
+    n, K = len(T), len(KNOTS); h = tips[:, 2:3] * KNOTS; z = tips[:, 2:3] - h; r0 = p["tip_r"]
+    D = np.array(D, float); R = _run(T, R)[:, None]; W = r0 + (R - r0) * KNOTS
+    least = np.minimum(np.maximum(0.5 * h, 0.7 * h - 0.05), W + 0.8); lim = np.tan(np.radians(p["angle"]))
+    allow = (past[None] - 0.5 * np.abs(T[:, None] - T[None])).max(1)[:, None] - W          # how far the axis may be outside the outline
+    a = (1 / np.maximum(np.diff(T), 1e-6)) if n > 1 else np.zeros(0); tree = tri_tree.of(mesh)
+    low, high = h[:, 1:-1] - h[:, :-2], h[:, 2:] - h[:, 1:-1]; b = (high / np.maximum(low + high, 1e-9))[..., None]
+
+    def room(D):
+        """Distance to the part (< 0 in it) and the way off it, seen from above."""
+        P_ = np.dstack([tips[:, None, :2] + D, z]); q = P_[:, 1:].reshape(-1, 3); d = -tri_tree.signed_distance(mesh, q)
+        c = tree.nearest(q)[1]; g = (q - c) * np.where(d < 0, -1.0, 1.0)[:, None]; g = g[:, :2] / np.maximum(np.linalg.norm(g, axis=1), 1e-9)[:, None]
+        return d.reshape(n, K - 1), g.reshape(n, K - 1, 2)
+
+    def shade(D):
+        x = shapely.points((tips[:, None, :2] + D[:, 1:]).reshape(-1, 2)); s = shapely.distance(x, out.exterior if out.geom_type == "Polygon" else out.boundary)
+        s = np.where(shapely.contains(out, x), -s, s); w = shapely.get_coordinates(shapely.shortest_line(x, out.boundary)).reshape(-1, 2, 2); v = (w[:, 1] - w[:, 0]) * np.where(s < 0, -1.0, 1.0)[:, None]
+        return s.reshape(n, K - 1), (v / np.maximum(np.abs(s), 1e-9)[:, None]).reshape(n, K - 1, 2)
+    shapely.prepare(out); first = room(D)[0]; must = least[:, 1:]; least = np.minimum(must, np.maximum(first, 0.0) + 0.3); s0 = shade(D)[0]; allow = allow[:, 1:]
+    for turn in range(turns):
+        if turn % 6 == 0:
+            at = D.copy(); d, g = room(D); s, v = shade(D)
+        if n > 1:
+            w = a[:, None, None]; m = np.zeros_like(D); k = np.zeros((n, 1, 1)); m[1:] += w * D[:-1]; k[1:] += w; m[:-1] += w * D[1:]; k[:-1] += w
+            D = 0.5 * D + 0.5 * m / k
+        D[:, 1:-1] += 0.4 * (b * D[:, :-2] + (1 - b) * D[:, 2:] - D[:, 1:-1])
+        D[:, -1] += 0.15 * (D[:, -2] + (D[:, -2] - D[:, -3]) * (h[:, -1] - h[:, -2])[:, None] / np.maximum(h[:, -2] - h[:, -3], 1e-9)[:, None] - D[:, -1])
+        e = D[:, 1:] - at[:, 1:]; lack = least - (d + (e * g).sum(2)); D[:, 1:] += np.clip(lack, 0, 0.3)[..., None] * g
+        e = D[:, 1:] - at[:, 1:]; over = s + np.einsum("ijk,ijk->ij", e, -v) - allow; D[:, 1:] += np.clip(over, 0, 0.3)[..., None] * v
+        D[:, 0] = 0
+        for k in range(1, K):
+            e = D[:, k] - D[:, k - 1]; m = np.linalg.norm(e, axis=1); D[:, k] = D[:, k - 1] + e * np.minimum(1, lim * (h[:, k] - h[:, k - 1]) / np.maximum(m, 1e-9))[:, None]
+    d = room(D)[0]; s = shade(D)[0]
+    W[:, 1:] = np.minimum(W[:, 1:], np.maximum(np.minimum(d - np.minimum(0.35, 0.5 * h[:, 1:] * 0.5), (past[None] - 0.5 * np.abs(T[:, None] - T[None])).max(1)[:, None] + 0.3 - s), r0))
+    W = np.maximum(_run(T, W), np.minimum(r0 + 0.5 * np.maximum(h - 0.35, 0), p["wall"]))           # a loop of two lines fits in from three layers under the weld on
+    for k in range(K - 2, 0, -1):                # no thicker up than it is below it
+        W[:, k] = np.minimum(W[:, k], np.maximum(W[:, k + 1], r0))
+    return D, W, float(np.maximum(must - d, 0).max(1).sum() + np.maximum(s - np.maximum(allow, -0.3), 0).max(1).sum())
+
+
+def _bends_at(D, h, near=0.05):
+    """The knots a curtain needs: those between which it runs straight, in every place along the line, are left out."""
+    K = D.shape[1]; keep = {0, K - 1}; todo = [(0, K - 1)]
+    while todo:
+        i, j = todo.pop()
+        if j - i < 2:
+            continue
+        u = ((h[:, i + 1:j] - h[:, i:i + 1]) / np.maximum(h[:, j:j + 1] - h[:, i:i + 1], 1e-9))[..., None]
+        e = np.abs(D[:, i + 1:j] - (D[:, i:i + 1] * (1 - u) + D[:, j:j + 1] * u)).max((0, 2)); k = int(e.argmax())
+        if e[k] > near:
+            keep.add(i + 1 + k); todo += [(i, i + 1 + k), (i + 1 + k, j)]
+    return sorted(keep)
 
 
 def anchor(mesh, line, p=P, cut=True, out=None, missing=None, others=(), past=None):
@@ -774,25 +918,18 @@ def anchor(mesh, line, p=P, cut=True, out=None, missing=None, others=(), past=No
     log = [(round(float(at_(tf[i:i + 1])[0, 2]), 1), round(float(fits[i][3]), 1), fits[i][4], fits[i][5]) for i in ok]
     if past is not None and max(f[2] for f in log) > 0:
         past.append(max(f[2] for f in log))
-    bent = np.array([p["open"][fits[i][6]][2] > 0 for i in ok]); cuts = [0, *(np.flatnonzero(np.diff(bent)) + 1), len(ok)]
-    for i, j in zip(cuts[:-1], cuts[1:]):    # smoothed along each stretch of one kind
-        k = slice(i, j); tips = at_(T[k])
-        if bent[i]:
-            K[k] = even_necks(mesh, tips, ways[ok][k], K[k], p)
-            C[k], R[k] = even_feet(mesh, out, K[k], T[k], C[k], R[k], dict(p, tip_r=float(RK[k].max()), free=0.0))
-        else:
-            C[k], R[k] = even_feet(mesh, out, tips, T[k], C[k], R[k], dict(p, free=2.0), along=ways[ok][k])
-            u = np.minimum(p["neck"], 0.5 * tips[:, 2]) / tips[:, 2]
-            K[k] = tips + u[:, None] * (np.column_stack([C[k], np.zeros(j - i)]) - tips); RK[k] = p["tip_r"] + u * (R[k] - p["tip_r"])
-    td = np.linspace(0, L[-1], max(2, int(np.ceil(L[-1] / p["draw_step"])) + 1))
-    tips = at_(td)
-    cx = np.interp(td, T, C[:, 0]); cy = np.interp(td, T, C[:, 1]); rr = np.interp(td, T, R)
-    dk = K - at_(T); kn = np.column_stack([np.interp(td, T, dk[:, k]) for k in range(3)]); rk = np.interp(td, T, RK)
-    kn = tips + kn * np.clip(0.5 * tips[:, 2] / np.maximum(-kn[:, 2], 1e-6), 0.0, 1.0)[:, None]          # past the last fitted tip the line may go lower
+    tips = at_(T); h = tips[:, 2:3] * KNOTS; dk = K - tips; u = np.clip(h / np.maximum(-dk[:, 2:3], 1e-6), 0, None); D = np.empty((len(T), len(KNOTS), 2))
+    for k in range(2):                       # as fitted: by the end of its neck to the bed
+        D[..., k] = np.where(u <= 1, u * dk[:, k:k + 1], dk[:, k:k + 1] + (C[:, k:k + 1] - tips[:, k:k + 1] - dk[:, k:k + 1]) * (h + dk[:, 2:3]) / np.maximum(tips[:, 2:3] + dk[:, 2:3], 1e-6))
+    cap = np.minimum(tips[:, 2] * np.tan(np.radians(p["max_side"])), [slims[i]["bulb_max"] for i in ok]); R = np.maximum(R, np.minimum(np.median(R), cap))
+    D, W = curtain(mesh, out, tips, T, D, R, np.array([max(f[2], 0.0) for f in log]), p)
+    td = np.linspace(0, L[-1], max(2, int(np.ceil(L[-1] / p["draw_step"])) + 1)); tips = at_(td)
+    at_d = lambda v: np.column_stack([np.interp(td, T, v[:, k]) for k in range(v.shape[1])])
+    dx, dy, W = at_d(D[..., 0]), at_d(D[..., 1]), at_d(W); h = tips[:, 2:3] * KNOTS
+    need = sorted({*_bends_at(np.dstack([dx, dy]), h), *_bends_at(W[..., None], h, 0.08)})
+    X = np.dstack([tips[:, :1] + dx, tips[:, 1:2] + dy, tips[:, 2:3] - h])[:, need]; W = W[:, need]
     sph = lambda c, r, n: m3.Manifold.sphere(float(r), n).translate(tuple(map(float, c)))
-    ts = [sph(t, p["tip_r"], 24) for t in tips]
-    ks = [sph(t, r, 24) for t, r in zip(kn, rk)]
-    bs = [sph((x, y, 0.0), r, 40) for x, y, r in zip(cx, cy, rr)]
+    rows = [[sph(c, r, 24 if k < len(need) - 1 else 40) for c, r in zip(X[:, k], W[:, k])] for k in range(len(need))]
     lost = []
     if missing is not None:
         edge = [-1] + ok + [len(tf)]
@@ -802,7 +939,7 @@ def anchor(mesh, line, p=P, cut=True, out=None, missing=None, others=(), past=No
                 lost.append((lo, hi)); missing.append(at_(np.linspace(lo, hi, max(2, int((hi - lo) / 0.4) + 1))))
     inside = lambda t: any(a <= t <= b for a, b in lost)
     hulls = [m3.Manifold.batch_hull([a[i], a[i + 1], b[i], b[i + 1]]) for i in range(len(td) - 1)
-             if not inside((td[i] + td[i + 1]) / 2) for a, b in ((ts, ks), (ks, bs))]
+             if not inside((td[i] + td[i + 1]) / 2) for a, b in zip(rows[:-1], rows[1:])]
     if not hulls:
         return None, []
     body = m3.Manifold.batch_boolean(hulls, m3.OpType.Add).trim_by_plane((0, 0, 1), 0.0)
@@ -811,7 +948,7 @@ def anchor(mesh, line, p=P, cut=True, out=None, missing=None, others=(), past=No
         body = body - part
     o = body.to_mesh()
     body = trimesh.Trimesh(np.asarray(o.vert_properties)[:, :3], np.asarray(o.tri_verts), process=False)  # merging float32 duplicates breaks the volume
-    info = [[[*tips[i], p["tip_r"]], [*kn[i], rk[i]], [cx[i], cy[i], 0.0, rr[i]]] for i in range(len(td))]
+    info = [[[*c, r] for c, r in zip(X[i], W[i])] for i in range(len(td))]
     for z, r, ov, gap in log:
         print(f"  z {z}: base R {r}, reach {ov}, gap {gap}")
     return body, info
