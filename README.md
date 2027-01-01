@@ -53,22 +53,128 @@ File -> Plugins -> Curl Anchors -> Config, or Configure in the process's Plugin 
 
 ![Settings](docs/img/anchors-settings.png)
 
-| Setting | Default | Meaning |
+The names in the settings window open the same pictures.
+
+| Setting | Default | What it is |
 |---|---|---|
-| Anchors | on | write the anchors |
-| Least shrinkage | 0.4 % | a filament that shrinks less gets no anchors by itself, see [Which parts get anchors](#which-parts-get-anchors); 0 = any filament |
-| Replace supports | on | with supports on: where an enforcer or enforcer painting gets anchors, no supports are printed; off = both |
-| Anchor spacing | 0 (by filament) | an anchor at least this often between the ends of an edge: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm |
-| Stand on the part | on | an edge with the part itself below gets an anchor from there; off = anchors only on the bed |
-| Weld gaps | -1 | -1 = the weld comes in dashes and the plugin works out the gaps; 0 = no gaps, welded all along; any other number multiplies the gaps it works out, 0.5 = half as long. See [How firmly an anchor holds](#how-firmly-an-anchor-holds) |
-| Weld length | -1 | with gaps only: the welded stretches between them, worked out too; any other number multiplies them |
-| Dashes at the edges | off | with gaps only: off = the anchors at edges and corners, sharp or rounded, are welded whole, only those between them come in dashes; on = all of them do |
-| Dashes at the foot | off | with gaps only, for an anchor that stands on the part, not on the bed: off = its foot is welded whole; on = the foot comes in dashes too, so the anchor breaks off at both ends |
-| Weld width | -1 | under steep edges: how wide the nose of an anchor is where it touches the part, in mm. -1 = one line of the slicer, 0.42 mm with a 0.4 mm nozzle; wider holds more and leaves more of a scar. Never less than one line or more than two |
-| One-line welds | off | under steep edges: off = the nose of an anchor is two lines, there and back; on = a single line, shorter, that comes off easier, often by itself as the part cools |
-| Interface weld width | 0 mm | the weld is printed with the support interface filament and is this wide; 0 = with the filament of the part |
-| Anchor brim width | 5 mm | brim around each anchor base on the first layer; 0 = no brim |
-| Anchor brim gap | 0 mm | gap between that brim and the anchor; 0 = fused to it. To the part the brim always keeps a line's width; the part's own brim is cut 0.1 mm off the anchor |
+| [Anchors](#anchors) | on | write the anchors |
+| [Least shrinkage](#least-shrinkage) | 0.4 % | filaments that shrink less get no anchors |
+| [Intermediate anchors](#intermediate-anchors) | on | anchors also between the edges and corners |
+| [Intermediate spacing](#intermediate-spacing) | -1 | how often those stand |
+| [Merge with supports](#merge-with-supports) | on | what happens where supports and anchors meet |
+| [On build plate only](#on-build-plate-only) | off | whether an anchor may stand on the part |
+| [Dashes on](#dashes-on) | Intermediate anchors | which anchors touch the part in dashes |
+| [Dashes on anchor feet](#dashes-on-anchor-feet) | off | dashes where an anchor stands on the part |
+| [Dash gaps](#dash-gaps) | -1 | the gaps between the dashes |
+| [Dash length](#dash-length) | -1 | the dashes themselves |
+| [Tip width](#tip-width) | -1 | how wide an anchor touches the part |
+| [One-line tip](#one-line-tip) | off | a weaker tip that comes off by itself |
+| [Interface tip width](#interface-tip-width) | 0 mm | the tip in the support interface filament |
+| [Brim width](#brim-width) | 5 mm | brim around the base of an anchor |
+
+### Anchors
+
+Write the anchors.
+
+A slope of 45 degrees.
+
+![Anchors](docs/img/settings/anchors.png)
+
+### Least shrinkage
+
+A filament that shrinks less gets no anchors by itself, see [Which parts get anchors](#which-parts-get-anchors); 0 = any filament.
+
+### Intermediate anchors
+
+Anchors also between those at the edges and corners, so that a wide surface is held all over; off = only at the edges and corners. A surface with no edge at all, such as the underside of a lying cylinder, keeps its anchors: nothing else holds it.
+
+The anchors at the two ends stay.
+
+![Intermediate anchors](docs/img/settings/intermediate-anchors.png)
+
+### Intermediate spacing
+
+An anchor at least this often between those at the edges and corners. -1 = by filament: 5 mm for PC, 8 for PC-ABS and PC-CF, 20 for PLA, 100 for TPU, 10 for all others (ABS, ASA, PETG, nylon); the least is 2.5 mm.
+
+![Intermediate spacing](docs/img/settings/intermediate-spacing.png)
+
+### Merge with supports
+
+With supports on, where an enforcer or enforcer painting gets anchors: on = the anchors hold the part there and the supports everywhere else; off = both are printed there.
+
+Two shelves with supports on, in green; the near one is marked with a support enforcer.
+
+![Merge with supports](docs/img/settings/merge-with-supports.png)
+
+### On build plate only
+
+As of the supports: on = anchors stand on the build plate only; off = where the part itself is below an edge, the anchor stands on it.
+
+![On build plate only](docs/img/settings/on-build-plate-only.png)
+
+### Dashes on
+
+These anchors touch the part in dashes and break off easier, the others all along: None, Intermediate anchors or All anchors. The ones at edges and corners, sharp or rounded, are pulled the hardest and hold less with dashes. See [How firmly an anchor holds](#how-firmly-an-anchor-holds).
+
+The anchors from the side of the part, which is hidden; what touches the part is pink. The right-hand one stands at the corner.
+
+![Dashes on](docs/img/settings/dashes-on.png)
+
+### Dashes on anchor feet
+
+For an anchor that stands on the part, not on the plate: on = its foot is in dashes too, so it breaks off at both ends.
+
+The same anchors from below, without the part under them.
+
+![Dashes on anchor feet](docs/img/settings/dashes-on-anchor-feet.png)
+
+### Dash gaps
+
+The gaps between the dashes. -1 = worked out by the plugin; any other number multiplies what it works out, 0.5 = half as long; 0 = no gaps anywhere.
+
+Every picture has the dashes closer together towards the top, where the edge pulls the hardest.
+
+![Dash gaps](docs/img/settings/dash-gaps.png)
+
+### Dash length
+
+The dashes themselves, worked out too; any other number multiplies them.
+
+![Dash length](docs/img/settings/dash-length.png)
+
+### Tip width
+
+Under steep edges: how wide the tip of an anchor is where it touches the part, in mm. -1 = one line of the slicer, 0.42 mm with a 0.4 mm nozzle; wider holds more and leaves more of a scar. Never less than one line or more than two.
+
+One layer from above: the walls of the part on the left, an anchor on the right.
+
+![Tip width](docs/img/settings/tip-width.png)
+
+### One-line tip
+
+Under steep edges: off = the tip of an anchor is two lines, there and back; on = a single line, shorter, that comes off easier, often by itself as the part cools.
+
+One layer from above.
+
+![One-line tip](docs/img/settings/one-line-tip.png)
+
+### Interface tip width
+
+The tip is printed with the support interface filament and is this wide; 0 = with the filament of the part.
+
+The anchors without the part, by filament: blue is the support interface filament.
+
+![Interface tip width](docs/img/settings/interface-tip-width.png)
+
+### Brim width
+
+Brim around each anchor base on the first layer, fused to it; 0 = no brim. To the part it always keeps a line's width or more; the part's own brim is cut 0.1 mm off the anchor.
+
+![Brim width](docs/img/settings/brim-width.png)
+
+### Settings of older versions
+
+Settings saved by 0.5.4 and older keep their meaning: Stand on the part off is now On build plate only on, and an anchor spacing of 0 is -1.
 
 Under a surface flatter than 30 degrees to the bed the ties are never more than 5 mm apart: between them the plastic has to
 bridge. Such a surface gets no ties across it where no place is farther than 5 mm from a wall that carries it: a slot, the
@@ -101,16 +207,16 @@ A straight edge that rises at less than 45° and is 5 mm long or more gets one w
 
 ## How firmly an anchor holds
 
-An anchor is welded to the part along its line, in the part's own plastic, by a thin nose. It goes straight down in the shade of the
+An anchor is welded to the part along its line, in the part's own plastic, by a thin tip. It goes straight down in the shade of the
 part, at 60° or more to the faces beside it where there is room for that. Where there is not, it leans out from under the part, a few millimetres at the
 most and never flatter than 30° to a face: a sheet of plastic that lies along a face bakes onto it and does not come off. A bent anchor is the last
 resort. An edge with no room for any of these gets no anchor, and the message after slicing counts it.
 
-Under a steep edge the anchor is a loop that runs out into a nose a quarter of a millimetre long, square to the face of the part. The nose is two lines that run out into a sharp point at the part: the nozzle starts at the far side of the loop, goes to the part and comes back, so the plastic flows already where it has to weld, and the weld is still only one line wide. With **Weld width** above that the two lines stay apart at the part. The sizes are for a 0.4 mm nozzle and grow with the line width. With **One-line welds** on the nose is a single line, 0.15 mm long, and the nozzle starts at the part: it held the edges of a print in ABS to the end and came off by itself while the part cooled.
+Under a steep edge the anchor is a loop that runs out into a tip a quarter of a millimetre long, square to the face of the part. The tip is two lines that run out into a sharp point at the part: the nozzle starts at the far side of the loop, goes to the part and comes back, so the plastic flows already where it has to weld, and the weld is still only one line wide. With **Tip width** above that the two lines stay apart at the part. The sizes are for a 0.4 mm nozzle and grow with the line width. With **One-line tip** on it is a single line, 0.15 mm long, and the nozzle starts at the part: it held the edges of a print in ABS to the end and came off by itself while the part cooled.
 
 On the bed the anchor and its brim keep at least a line's width away from the part, while the brim itself is fused to the anchor.
 
-With **Weld gaps** at -1, the default, the weld of the anchors between the edges comes in dashes and breaks off easier. Those at the edges and corners are welded whole. The plugin works them out for every place of every line:
+By default the weld of the intermediate anchors, those between the edges, comes in dashes and breaks off easier. Those at the edges and corners are welded whole. **Dashes on** sets which come in dashes. The plugin works the dashes out for every place of every line:
 
 - They are counted in layers: one layer welded, then one or two left out. Where the shrinkage pulls harder two or three layers in a row are
   welded for one left out, never more. Only a line that lies in one layer, such as the edge of a level shelf, is cut along the layer: 2 mm welded, up to
@@ -118,16 +224,14 @@ With **Weld gaps** at -1, the default, the weld of the anchors between the edges
 - The pull is strongest at the free end of a line and fades towards its root, where the part or the bed holds the edge anyway. So the dashes
   are dense at the free end and thin out to the root. A line with two free ends is dense at both. The pull grows with the thickness of the part above, with the distance
   to the next anchor and with the shrinkage of the filament (its preset, or the usual figure where that is left at 100 %). A free end is always welded for 2 to 3 mm.
-- Anchors at the edges and corners of the part, sharp or rounded, take about twice the pull. That is why they are welded whole, and closer than the others with **Dashes at the edges** on.
-- An anchor that stands on the part has a second weld, at its foot, whole or, with **Dashes at the foot** on, in dashes of the same kind. It gets no brim: the part under it is its brim.
+- Anchors at the edges and corners of the part, sharp or rounded, take about twice the pull. That is why they are welded whole, and closer than the others with dashes on them too.
+- An anchor that stands on the part has a second weld, at its foot, whole or, with **Dashes on anchor feet** on, in dashes of the same kind. It gets no brim: the part under it is its brim.
 - In a layer by layer shrinkage model such a weld covers 50 to 85 % of a line, and the edge lifts as much as with a whole weld (to 0.002 mm).
   The ends of a line carry the most, as much as those of a whole weld; between them the dashes carry up to 20 MPa instead of 12.
 
-**Weld gaps** and **Weld length** are factors on what was worked out: 0.5 for the gaps holds more, 2 breaks off easier, 0 welds the whole line. With **Dashes at the edges**
-off the anchors at edges and corners are welded whole and only those between them come in dashes. With **Dashes at the foot** off the anchors that stand on the part
-have a whole foot.
+**Dash gaps** and **Dash length** are factors on what was worked out, the same for all kinds: 0.5 for the gaps holds more, 2 breaks off easier, 0 welds the whole line.
 
-**Interface weld width**: the weld is printed with the filament set as Support interface filament, in the same tool change OrcaSlicer
+**Interface tip width**: the weld is printed with the filament set as Support interface filament, in the same tool change OrcaSlicer
   makes for it, so no change is added. It needs supports switched on for the part and Top Z distance 0, and works on the layers where OrcaSlicer
   prints support interface under this part; on the others the weld stays in the part's plastic. Such a weld holds less, so it is wider
   (1.2 mm is three lines) and has no gaps. The same goes for the foot of an anchor on the part.
@@ -205,7 +309,7 @@ fused to it. The exception is the interface weld, see [How firmly an anchor hold
 
 Where a support enforcer or enforcer painting gets anchors, they come in place of the supports: an anchor often does the job
 better. Supports are taken out of the G-code there up to 10 mm from an anchor. What also carries an unmarked overhang
-stays, a common trunk for one. Untick Replace supports to have both.
+stays, a common trunk for one. Untick Merge with supports to have both.
 
 The supports go around the anchors only when the object is sliced from scratch. If supports are switched on, painted or changed after slicing,
 OrcaSlicer redoes only the supports and builds them straight through the anchors. The plugin then only cuts them out of

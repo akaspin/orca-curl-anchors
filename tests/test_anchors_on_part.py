@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import trimesh
 
 T = pytest.importorskip("trimesh")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "curl_anchors" / "core"))
@@ -411,3 +412,20 @@ def test_no_layer_of_an_anchor_goes_missing(monkeypatch):
     monkeypatch.setattr(Path2D, "polygons_full", property(lambda self: []))
     got = G.sections(b, zs)
     assert all(g is not None for g in got) and np.allclose([g.area for g in got], want, rtol=.01)
+
+
+@pytest.mark.parametrize("name, edges", [("shelf", 3), ("prism", 6), ("cylinder", None)])
+def test_without_the_intermediate_anchors_those_at_the_edges_stay(name, edges):
+    """User, 2027-01-01: two kinds of anchors, those at the edges and those between them, and a switch for the latter."""
+    box = lambda *b: trimesh.creation.box(bounds=np.reshape(b, (2, 3)))
+    if name == "shelf":
+        m = trimesh.boolean.union([box(0, 0, 0, 10, 40, 30), box(0, 0, 26, 40, 40, 30)], engine="manifold")
+    elif name == "prism":
+        t = np.linspace(0, 2 * np.pi, 6, endpoint=False); c = np.c_[np.cos(t), np.sin(t), 0 * t]
+        m = trimesh.convex.convex_hull(np.r_[c * 10, c * 25 + [0, 0, 25]])
+    else:
+        m = trimesh.creation.cylinder(10, 40, sections=96); m.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])); m.apply_translation([0, 0, 10])
+    _, lines, i = A.build_object(m, dict(A.P, between=False, bend=0), log=lambda *_: None)
+    assert len(lines) > 0 and not any(np.asarray(q, float).tobytes() in i["mid"] for q in lines)
+    if edges is not None:
+        assert len(lines) == edges

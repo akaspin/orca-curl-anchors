@@ -931,9 +931,9 @@ def dashes(s, layer, thick, pitch=5.0, shrink=0.7, gap=1.0, length=1.0, edge=Fal
     return [(float(A[i, 0]), float(A[j - 1, 1])) for i, j in zip(x[::2], x[1::2])]
 
 
-def welds_of(lines, tops, P, spacing=10.0, shrink=0.7, gap=1.0, length=1.0, mid=None, edges=True, feet=None):
+def welds_of(lines, tops, P, spacing=10.0, shrink=0.7, gap=1.0, length=1.0, mid=None, edges=True, feet=None, mids=True):
     """dashes() for every anchor line of an object: tops = its layers (top z), P = the part's section on each.
-    mid: the bytes of the lines between edges and corners, None = all of them; edges=False: the others are welded whole.
+    mid: the bytes of the lines between edges and corners, None = all of them; edges=False: the others are welded whole; mids=False: these are.
     feet: {bytes of a line: where it stands on the part, [(x, y, height, normal z)]}: returns (welds, what is left out
     under the feet: [(lowest, highest z of the layers it takes, polygon the anchor keeps off the part in)]) instead. A
     foot takes the pull its weld above takes; it is dashed even where the weld above is whole."""
@@ -972,7 +972,7 @@ def welds_of(lines, tops, P, spacing=10.0, shrink=0.7, gap=1.0, length=1.0, mid=
             near = float(np.median(cKDTree(pts[~mine]).query(pts[mine])[0]))
         t = np.interp(s, every[n][0], deep[mine]); edge = mid is not None and np.asarray(lines[n]).tobytes() not in mid
         near = float(np.clip(near, 3.0, 10.0)); ends = (rooted(X, 1), rooted(X, -1))
-        out.append([(0.0, s[-1])] if edge and not edges else
+        out.append([(0.0, s[-1])] if not (edges if edge else mids) else
                    dashes(s, np.searchsorted(to_, X[:, 2] - 1e-6), t, near, shrink, gap, length, edge, ends))
         F = (feet or {}).get(np.asarray(lines[n]).tobytes())
         if F is None:
@@ -1361,7 +1361,7 @@ class Cancelled(Exception):
     pass
 
 
-def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None, dash=None, interface=0.0, dash_edges=True, dash_feet=True, one_line=False, width=-1.0):
+def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=None, dash=None, interface=0.0, dash_edges=True, dash_feet=True, one_line=False, width=-1.0, dash_mids=True):
     """Write the anchors into the G-code lines (list of str, no newlines) of a sliced plate.
 
     items: one per sliced object, dict(part, body, lines[, ref, index, name]): the part and the
@@ -1376,7 +1376,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
     stand in for the slicer's supports there (support_swap.py). dash: (factor on the gaps, factor on the welds):
     the weld along the anchor lines comes in dashes worked out from the pull of the shrinkage at each place (dashes()),
     between them the anchor ends a layer below the part; item["shrink"] = %, item["spacing"] = mm, item["mid"]: the lines
-    between edges and corners (anchor_trees.build_object), the others are welded closer, or whole with dash_edges=False.
+    between edges and corners (anchor_trees.build_object), the others are welded closer, or whole with dash_edges=False; dash_mids=False: the lines between whole.
     item["past"]: {bytes of a line: mm} of the anchors that stand out past the part's outline and are printed there
     (anchor_trees.build_object); the others are printed under the part only.
     item["closer"]: a function that builds the item's anchors anew with those of some lines (their bytes) kept in the part's
@@ -1608,7 +1608,7 @@ def anchor_gcode(lines, items, log=print, brim=None, progress=None, cancelled=No
         kept = keep if drop else [k for k, b in enumerate(it.get("bodies") or []) if b is not None]
         far = beyond([it["lines"][k] for k in kept], [it["bodies"][k] for k in kept], it.get("past")) if it.get("past") and it.get("bodies") else []
         w = welds_of(lns, sorted(set(P)), P, it.get("spacing") or 10.0, it.get("shrink") or 0.7, *dash,
-                     mid=it.get("mid"), edges=dash_edges, feet=(it.get("feet") or {}) if dash_feet else {}) if dash else (None, [])
+                     mid=it.get("mid"), edges=dash_edges, feet=(it.get("feet") or {}) if dash_feet else {}, mids=dash_mids) if dash else (None, [])
         geo[key] = dict(A=A, P=P, out=out, far=far, lines=lns, h=h, welds=w[0], off=w[1], stands=any(np.asarray(q).tobytes() in (it.get("feet") or {}) for q in lns))
     inst = [(n, lab, sh) for n, lab, sh in inst if geo[(n, lab) if (n, lab) in blocked else (n, None)] is not None]
     stats["instances"] = len(inst)

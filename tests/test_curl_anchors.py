@@ -527,6 +527,9 @@ def test_edges_are_welded_closer_or_whole():
     assert dashed != pytest.approx(whole)
     assert run(dash=(1.0, 1.0), dash_edges=False, item={"mid": set()}) == pytest.approx(whole)
     assert run(dash=(1.0, 1.0), dash_edges=False, item={"mid": mid}) == pytest.approx(dashed)
+    assert run(dash=(1.0, 1.0), dash_mids=False, item={"mid": mid}) == pytest.approx(whole)
+    assert run(dash=(1.0, 1.0), dash_mids=False, item={"mid": set()}) == pytest.approx(run(dash=(1.0, 1.0), item={"mid": set()}))
+    assert run(dash=(2.0, 0.5), dash_mids=False, item={"mid": set()}) < whole - 1 == pytest.approx(run(dash=(2.0, 0.5), dash_mids=False, item={"mid": mid}) - 1)
     share = lambda **k: _gaps(_welds(_slope(45), **k)).sum()
     assert 0 < share(edge=True) < share()
 

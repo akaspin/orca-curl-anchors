@@ -58,6 +58,8 @@ P = dict(
     neck_grow=0.12,     # half width per mm
     spacing=10.0,       # widest gap between neighbouring lines of an edge, mm (ABS; the plugin sets it by filament)
     fit_step=1.5,       # drops fitted every 1.5 mm along the line, mm
+    between=True,       # the lines between those at the edges and corners (user, 2027-01-01); False = not them. A surface with no edge at all
+                        # keeps its lines: nothing else holds it
     on_part=True,       # where the part itself is below: an anchor from its top surface (stand)
     foot_r=0.42,        # half width of such an anchor's foot: two lines, as the weld of the tip, so it comes off
     belly=2.5,          # the most it widens to half way up, mm
@@ -1307,6 +1309,11 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
         lines = [q for q in lines if len(q)]
         made[found_key] = (lines, overhangs.small_shelves(mesh, lines, p["shelf"], near=1.2 * a), s, an, ke, r["nvox"], smooth, ledges)
     lines, small, s, an, ke, nvox, smooth, ledges = made[found_key]
+    if not p["between"]:
+        drop = {np.asarray(q["pts"], float).tobytes() for q in an if q["kind"] == "mid" and q["edged"]}
+        stay = [q.tobytes() not in drop for q in lines]
+        lines, small = [q for q, x in zip(lines, stay) if x], [y for y, x in zip(small, stay) if x]
+        an = [q for q in an if np.asarray(q["pts"], float).tobytes() not in drop]
     everyone = lines; every = len(lines); lines = [q for q, x in zip(lines, small) if not x or (asked is not None and asked(q))]
     small = every - len(lines) + ledges
     is_low = [_low(q, p) for q in lines]

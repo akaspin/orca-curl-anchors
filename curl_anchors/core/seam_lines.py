@@ -302,6 +302,19 @@ def _fine(v, f, a, many=1_000_000):
     return v, inv.reshape(-1, 3), ix
 
 
+def _along(seam_list, sub, a):
+    """Whether an edge seam runs along this surface for a millimetre or more: its anchors are those between."""
+    near = cKDTree(sub.triangles_center); low, high = sub.bounds[0] - a, sub.bounds[1] + a
+    for s in seam_list or []:
+        P = np.asarray(s["pts"], float)
+        if (P.max(0) < low).any() or (P.min(0) > high).any():
+            continue
+        l = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]; at = np.arange(0, l[-1] + 1e-9, 0.25)
+        if (near.query(np.column_stack([np.interp(at, l, P[:, k]) for k in range(3)]))[0] <= a).sum() >= 4:
+            return True
+    return False
+
+
 def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-0.1, flat_deg=30.0, steep_nz=-0.866, min_h=1.0, dense=None):
     """Intermediate seams (verticals between the edge seams) on every connected downward surface
     that lifts above T. Each line starts at the BASE of the incline (its lower boundary: bed, step
@@ -310,6 +323,7 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
     seams (`seam_list`) along the base; the gap comes from `spacing` (physics), `step` overrides
     it. A line rising less than `min_h` is too low an anchor: none is placed. f0 and depth use
     the upper boundary (where the surface hangs from material above).
+    "edged": the surface has anchors at its edges or corners too, this one is between them.
     dense=<gap>: candidates for `anchor_refine` instead: lines every <gap> mm, each tagged with its
     surface, base and position t on the base; returns (lines, bases) with the interval ends."""
     import trimesh
@@ -483,7 +497,8 @@ def anchors(seam_list, step, mesh, xyz, lift, T=0.085, a=0.75, zbed=0.05, down=-
             pts = np.asarray(m.triangles_center)[bad]
             for q in _between(pq, sub, pts[pts[:, 2] > min_h], nb + cuts, st, min(0.15, a / 4)):
                 cuts.append(q); tags.append((-1, 0.0, False))
-        out += [dict(kind="corner" if tg_[2] else "mid", pts=np.round(c, 3).tolist(), step=round(st, 2), f0=round(f0, 3), depth=round(depth, 2), comp=k, base=tg_[0], t=round(float(tg_[1]), 3)) for c, tg_ in zip(cuts, tags)]
+        edged = any(tg_[2] for tg_ in tags) or (bool(cuts) and _along(seam_list, sub, a))
+        out += [dict(kind="corner" if tg_[2] else "mid", edged=edged, pts=np.round(c, 3).tolist(), step=round(st, 2), f0=round(f0, 3), depth=round(depth, 2), comp=k, base=tg_[0], t=round(float(tg_[1]), 3)) for c, tg_ in zip(cuts, tags)]
     return (out, metas) if dense else out
 
 

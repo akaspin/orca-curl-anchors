@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.5.4"
+# version = "0.5.5"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -37,7 +37,7 @@ slicing.
 Which parts get anchors: those whose filament warps (_warps: the shrinkage set in its preset, or its
 softening temperature where none is set). A support blocker part or blocker paint takes the anchors
 away; an enforcer or enforcer paint asks for them on any filament, with the supports on or off; with
-them on the supports there are left out of the G-code (replace_supports, support_swap.py). Orca only tells that a part is painted, not where: the paint is read from a copy
+them on the supports there are left out of the G-code (merge_supports, support_swap.py). Orca only tells that a part is painted, not where: the paint is read from a copy
 of the project written on the UI thread, which the panel's page is asked to reach (_Panel.on_ui).
 
 Packed as one wheel (Orca refuses a plugin folder holding both a .py and a .whl): this file is
@@ -96,18 +96,19 @@ def _no_foreign_files():
 
 _DEFAULTS = {"enabled": True,
              "min_shrink": 0.4,       # %, filaments that shrink less get no anchors by themselves; 0 = any filament
-             "replace_supports": True,  # where an enforcer or enforcer paint asks for anchors: no supports there
-             "on_part": True,         # an edge with the part itself below gets an anchor from there
-             "spacing": 0.0,          # mm, widest gap between neighbouring anchors of an edge; 0 = by filament
+             "merge_supports": True,    # where an enforcer or enforcer paint asks for anchors: no supports there
+             "build_plate_only": False,   # as of the supports: True = no anchors that stand on the part itself
+             "intermediate": True,    # the anchors between those at the edges and corners
+             "spacing": -1.0,         # mm, widest gap between neighbouring anchors of an edge; -1 = by filament
              "weld_gap": -1.0,        # factor on the gaps of the dashed weld worked out from the shrinkage: 0 = a whole weld, -1 = as worked out
              "weld_dash": -1.0,       # factor on the welded stretches between them, -1 = as worked out
-             "weld_edges": False,     # dashes on the anchors along the edges too; False = only on those between them
+             "weld_mid": True,        # dashes on the anchors between the edges and corners
+             "weld_edges": False,     # dashes on the anchors at the edges and corners
              "weld_feet": False,      # dashes under the anchors that stand on the part
              "weld_width": -1.0,      # mm, how wide the nose of an anchor is where it touches the part: -1 = one line, by the nozzle; two at the most
              "weld_one_line": False,  # the nose of an anchor at the part: False = two lines, there and back; True = one, shorter, breaks off easier
              "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
-             "brim_width": 5.0,       # mm of brim around each anchor base on the first layer, 0 = none
-             "brim_gap": 0.0}         # mm between that brim and the anchor, 0 = fused; to the part a line's width at least
+             "brim_width": 5.0}       # mm of brim around each anchor base on the first layer, fused to it, 0 = none
 # The plugin's own settings page in Orca's plugin dialogs (instead of the raw JSON editor). Orca
 # sandboxes it and hands it window.orca (getConfig/saveConfig/restoreDefaults/getContext/onConfig)
 # and its theme as --orca-* CSS variables (resources/web/dialog/js/plugin-config-ui.js).
@@ -115,14 +116,24 @@ _CONFIG_UI = """
 <style>
   body { font: 13px var(--orca-font, -apple-system, sans-serif); color: var(--orca-fg, #222);
          background: var(--orca-bg, #fff); margin: 0; padding: 4px 8px; }
-  .row { display: grid; grid-template-columns: 160px 130px 1fr; align-items: center; gap: 10px;
+  .row { display: grid; grid-template-columns: 170px 170px 1fr; align-items: center; gap: 10px;
          padding: 8px 0; border-bottom: 1px solid var(--orca-border, #ddd); }
   .row:last-of-type { border-bottom: 0; }
+  h4 { margin: 18px 0 2px; font-size: 13px; color: var(--orca-accent, #009688); }
+  h4:first-of-type { margin-top: 4px; }
   label { font-weight: 600; }
+  label.more { cursor: pointer; justify-self: start; border-bottom: 1px dotted var(--orca-muted, #888); }
+  label.more:hover, label.more.open { color: var(--orca-accent, #009688); border-color: currentColor; }
+  label.more:focus-visible { outline: 2px solid var(--orca-accent, #009688); outline-offset: 2px; }
+  .look { padding: 10px 0 14px; border-bottom: 1px solid var(--orca-border, #ddd); }
+  .look img { display: block; width: 100%; max-width: 900px; border-radius: 4px; }
+  .look div { margin-top: 8px; user-select: text; -webkit-user-select: text; }
   .hint { color: var(--orca-muted, #888); font-size: 12px; }
   input[type=number] { width: 70px; padding: 3px 6px; font: inherit; color: inherit;
          background: var(--orca-bg, #fff); border: 1px solid var(--orca-border, #ccc); border-radius: 4px; }
-  input:disabled { opacity: .5; }
+  select { width: 166px; padding: 3px 4px; font: inherit; color: inherit;
+         background: var(--orca-bg, #fff); border: 1px solid var(--orca-border, #ccc); border-radius: 4px; }
+  input:disabled, select:disabled { opacity: .5; }
   .row > span:nth-child(2) { white-space: nowrap; }
   .unit { margin-left: 4px; color: var(--orca-muted, #888); }
   .bar { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
@@ -135,48 +146,53 @@ _CONFIG_UI = """
   #note.bad { color: #c62828; }
   input:focus-visible, button:focus-visible { outline: 2px solid var(--orca-accent, #009688); outline-offset: 1px; }
 </style>
+<h4>Anchors</h4>
 <div class="row"><label for="enabled">Anchors</label>
   <span><input type="checkbox" id="enabled"></span>
-  <span class="hint">write anti-curl anchors under the overhanging edges</span></div>
-<div class="row"><label for="min_shrink">Least shrinkage</label>
+  <span class="hint">write anti-curl anchors under the overhanging edges and corners</span></div>
+<div class="row"><label for="min_shrink" data-plain="1">Least shrinkage</label>
   <span><input type="number" id="min_shrink" min="0" max="5" step="0.1"><span class="unit">%</span></span>
   <span class="hint">filaments that shrink less get no anchors: ABS set to 99.3 % shrinks 0.7 %. With 100 % in the filament preset the kind of plastic decides: ABS, ASA, PC, nylon, PP, PE, PPS get anchors, PLA, PETG and TPU do not, others by their softening temperature, from 85 °C up. 0 = any filament. For one part or place use Orca's support blockers, enforcers and support painting</span></div>
-<div class="row"><label for="spacing">Anchor spacing</label>
-  <span><input type="number" id="spacing" min="0" max="200" step="1"><span class="unit">mm</span></span>
-  <span class="hint">an anchor at least this often between the ends of an edge; 0 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
-<div class="row"><label for="replace_supports">Replace supports</label>
-  <span><input type="checkbox" id="replace_supports"></span>
-  <span class="hint">with supports on: where a support enforcer or enforcer painting gets anchors, no supports are printed; off = both, the supports around the anchors</span></div>
-<div class="row"><label for="on_part">Stand on the part</label>
-  <span><input type="checkbox" id="on_part"></span>
-  <span class="hint">an edge with the part itself below gets an anchor from there; it leaves a scar at both ends</span></div>
-<div class="row"><label for="weld_gap">Weld gaps</label>
-  <span><input type="number" id="weld_gap" min="-1" max="5" step="0.1"></span>
-  <span class="hint">0 = no gaps, welded all along. With gaps the weld comes in dashes and breaks off easier: where the shrinkage pulls hard they are short, elsewhere longer, up to 3 mm. -1 = worked out by the plugin, any other number multiplies what it worked out</span></div>
-<div class="row"><label for="weld_dash">Weld length</label>
-  <span><input type="number" id="weld_dash" min="-1" max="5" step="0.1"></span>
-  <span class="hint">with gaps only: the welded stretches between them, about 2 mm. -1 = worked out by the plugin, any other number multiplies them</span></div>
-<div class="row"><label for="weld_edges">Dashes at the edges</label>
-  <span><input type="checkbox" id="weld_edges"></span>
-  <span class="hint">on = the anchors along the edges of a surface come in dashes too, they hold less there; off = they are welded whole, only those between them come in dashes</span></div>
-<div class="row"><label for="weld_feet">Dashes at the foot</label>
+<div class="row"><label for="intermediate">Intermediate anchors</label>
+  <span><input type="checkbox" id="intermediate"></span>
+  <span class="hint">on = also anchors between those at the edges and corners; off = only at the edges and corners. A round part with no edge to hold it by keeps its anchors</span></div>
+<div class="row"><label for="spacing">Intermediate spacing</label>
+  <span><input type="number" id="spacing" min="-1" data-least="1" max="200" step="1"><span class="unit">mm</span></span>
+  <span class="hint">an anchor at least this often between those at the edges and corners. -1 = by filament: ABS, ASA, PETG, PA 10, PLA 20, PC 5, TPU 100</span></div>
+<div class="row"><label for="merge_supports">Merge with supports</label>
+  <span><input type="checkbox" id="merge_supports"></span>
+  <span class="hint">with supports on, where a support enforcer or enforcer painting gets anchors: on = the anchors hold the part there and the supports everywhere else; off = both are printed there, the supports around the anchors</span></div>
+<div class="row"><label for="build_plate_only">On build plate only</label>
+  <span><input type="checkbox" id="build_plate_only"></span>
+  <span class="hint">as with supports: on = anchors stand on the build plate only; off = where the part itself is below, they stand on it and leave a scar at both ends</span></div>
+<h4>Dashes: where an anchor touches the part along its line</h4>
+<div class="row"><label for="dashes_on">Dashes on</label>
+  <span><select id="dashes_on"><option value="none">None</option><option value="mid">Intermediate anchors</option>
+    <option value="all">All anchors</option></select></span>
+  <span class="hint">these anchors touch the part in dashes and break off easier, the others all along. The ones at the edges and corners are pulled the hardest and hold less with dashes</span></div>
+<div class="row"><label for="weld_feet">Dashes on anchor feet</label>
   <span><input type="checkbox" id="weld_feet"></span>
-  <span class="hint">an anchor that stands on the part, not on the bed: on = its foot comes in dashes too, so that it breaks off at both ends; off = the foot is welded whole</span></div>
-<div class="row"><label for="weld_width">Weld width</label>
+  <span class="hint">where an anchor stands on the part, not on the plate: on = its foot is in dashes too, so that it breaks off at both ends; off = all along</span></div>
+<div class="row"><label for="weld_gap">Dash gaps</label>
+  <span><input type="number" id="weld_gap" min="-1" max="5" step="0.1"></span>
+  <span class="hint">the gaps between the dashes, up to 3 mm: where the shrinkage pulls hard there are few, elsewhere more. -1 = worked out by the plugin, any other number multiplies what it worked out, 0 = no gaps anywhere</span></div>
+<div class="row"><label for="weld_dash">Dash length</label>
+  <span><input type="number" id="weld_dash" min="-1" max="5" step="0.1"></span>
+  <span class="hint">the dashes themselves, about 2 mm. -1 = worked out by the plugin, any other number multiplies what it worked out</span></div>
+<h4>Tip: how an anchor touches the part on a layer</h4>
+<div class="row"><label for="weld_width">Tip width</label>
   <span><input type="number" id="weld_width" min="-1" max="2" step="0.1"><span class="unit">mm</span></span>
-  <span class="hint">how wide the nose of an anchor is where it touches the part, under steep edges: wider holds more and leaves more of a scar. -1 = one line of the slicer, about 0.4 mm with a 0.4 mm nozzle; never less than one line or more than two</span></div>
-<div class="row"><label for="weld_one_line">One-line welds</label>
+  <span class="hint">how wide the tip of an anchor is where it touches the part, under steep edges: wider holds more and leaves more of a scar. -1 = one line of the slicer, about 0.4 mm with a 0.4 mm nozzle; never less than one line or more than two</span></div>
+<div class="row"><label for="weld_one_line">One-line tip</label>
   <span><input type="checkbox" id="weld_one_line"></span>
-  <span class="hint">under steep edges an anchor touches the part with a thin nose: off = two lines, there and back, which hold more; on = a single line, very short, which comes off easier, often by itself as the part cools</span></div>
-<div class="row"><label for="weld_interface">Interface weld width</label>
+  <span class="hint">under steep edges: off = the tip is two lines, there and back, which hold more; on = a single line, very short, which comes off easier, often by itself as the part cools</span></div>
+<div class="row"><label for="weld_interface">Interface tip width</label>
   <span><input type="number" id="weld_interface" min="0" max="3" step="0.1"><span class="unit">mm</span></span>
-  <span class="hint">the weld is printed with the filament set as Support interface filament, wider and without gaps, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>
-<div class="row"><label for="brim_width">Anchor brim width</label>
+  <span class="hint">the tip is printed with the filament set as Support interface filament, wider and without dashes, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>
+<h4>Brim around the anchors</h4>
+<div class="row"><label for="brim_width">Brim width</label>
   <span><input type="number" id="brim_width" min="0" max="30" step="0.5"><span class="unit">mm</span></span>
-  <span class="hint">brim around each anchor base on the first layer; 0 = no brim</span></div>
-<div class="row"><label for="brim_gap">Anchor brim gap</label>
-  <span><input type="number" id="brim_gap" min="0" max="3" step="0.05"><span class="unit">mm</span></span>
-  <span class="hint">gap between that brim and the anchor; 0 = the brim is fused to it. It keeps a line's width or more off the part</span></div>
+  <span class="hint">brim around each anchor base on the first layer, fused to it; it keeps a line's width or more off the part. 0 = no brim</span></div>
 <div class="bar">
   <span id="note" class="hint" role="status"></span>
   <button id="restore">Restore defaults</button>
@@ -185,13 +201,14 @@ _CONFIG_UI = """
 <script>
   var DEF = __DEFAULTS__;
   var $ = function (id) { return document.getElementById(id); };
-  var KEYS = Object.keys(DEF), saved = {};
+  var saved = {};
+  var KEYS = Object.keys(DEF).filter(function (k) { return k !== "weld_mid" && k !== "weld_edges"; }).concat("dashes_on");    // one list for the two
   function read() {
-    var c = { enabled: $("enabled").checked, on_part: $("on_part").checked, replace_supports: $("replace_supports").checked,
-              weld_edges: $("weld_edges").checked, weld_feet: $("weld_feet").checked, weld_one_line: $("weld_one_line").checked, rev: 2 };
-    ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_width", "weld_interface", "brim_width", "brim_gap"].forEach(function (k) {
+    var c = { enabled: $("enabled").checked, build_plate_only: $("build_plate_only").checked, merge_supports: $("merge_supports").checked,
+              intermediate: $("intermediate").checked, weld_mid: $("dashes_on").value !== "none", weld_edges: $("dashes_on").value === "all", weld_feet: $("weld_feet").checked, weld_one_line: $("weld_one_line").checked };
+    ["min_shrink", "spacing", "weld_gap", "weld_dash", "weld_width", "weld_interface", "brim_width"].forEach(function (k) {
       var v = parseFloat($(k).value);
-      c[k] = isFinite(v) && (v >= 0 || (v === -1 && $(k).min === "-1")) ? v : DEF[k];
+      c[k] = isFinite(v) && (v >= +($(k).dataset.least || 0) || (v === -1 && $(k).min === "-1")) ? v : DEF[k];
     });
     return c;
   }
@@ -208,11 +225,11 @@ _CONFIG_UI = """
   function fault() {
     var text = "";
     document.querySelectorAll("input[type=number]").forEach(function (e) {
-      var v = e.validity, own = e.min === "-1" && e.value < 0 && e.value > -1;
+      var v = e.validity, own = e.min === "-1" && e.value > -1 && e.value < +(e.dataset.least || 0);
       var bad = !e.disabled && (v.badInput || v.rangeUnderflow || v.rangeOverflow || own || e.value === "");
       e.classList.toggle("bad", bad);
       if (bad && !text) text = document.querySelector("label[for=" + (e.id === "speed_max" ? "speed_min" : e.id) + "]").textContent + ": " +
-        (e.min === "-1" ? "-1, or 0" : e.min) + " to " + e.max;
+        (e.min === "-1" ? "-1, or " + (e.dataset.least || 0) : e.min) + " to " + e.max;
     });
     return text;
   }
@@ -228,37 +245,38 @@ _CONFIG_UI = """
     var ctx = window.orca.getContext() || {};
     var ro = ctx.readOnly === true;
     KEYS.forEach(function (k) { $(k).disabled = ro; });
-    $("replace_supports").disabled = $("min_shrink").disabled = ro || !$("enabled").checked;
-    $("on_part").disabled = ro || !$("enabled").checked;
-    $("spacing").disabled = ro || !$("enabled").checked;
-    $("weld_gap").disabled = ro || !$("enabled").checked;
-    $("weld_dash").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
-    $("weld_edges").disabled = ro || !$("enabled").checked || read().weld_gap === 0;
-    $("weld_feet").disabled = ro || !$("enabled").checked || !$("on_part").checked || read().weld_gap === 0;
+    $("merge_supports").disabled = $("min_shrink").disabled = ro || !$("enabled").checked;
+    $("build_plate_only").disabled = ro || !$("enabled").checked;
+    $("intermediate").disabled = ro || !$("enabled").checked;
+    $("spacing").disabled = ro || !$("enabled").checked || !$("intermediate").checked;
+    var c = read(), dashes = c.intermediate && c.weld_mid || c.weld_edges || c.weld_feet && !c.build_plate_only;
+    $("weld_gap").disabled = ro || !c.enabled || !dashes;
+    $("weld_dash").disabled = ro || !c.enabled || !dashes || c.weld_gap === 0;
+    $("dashes_on").disabled = ro || !$("enabled").checked;
+    $("weld_feet").disabled = ro || !$("enabled").checked || $("build_plate_only").checked;
     $("weld_one_line").disabled = ro || !$("enabled").checked;
     $("weld_width").disabled = ro || !$("enabled").checked || $("weld_one_line").checked;
     $("weld_interface").disabled = ro || !$("enabled").checked;
     $("brim_width").disabled = ro || !$("enabled").checked;
-    $("brim_gap").disabled = ro || !$("enabled").checked || read().brim_width === 0;
     note(ro, dirty());
     $("restore").disabled = ro || (ctx.scope === "preset" && !ctx.hasPresetOverride);
   }
   function show(cfg) {
     var c = Object.assign({}, DEF, cfg || {});
     $("enabled").checked = c.enabled !== false;
-    $("on_part").checked = c.on_part !== false;
-    $("replace_supports").checked = c.replace_supports !== false;
-    $("weld_edges").checked = c.weld_edges !== false;
+    $("build_plate_only").checked = c.build_plate_only === true || (cfg || {}).on_part === false;        // 0.5.4 and older: on_part
+    $("merge_supports").checked = c.merge_supports !== false && (cfg || {}).replace_supports !== false;        // 0.5.4 and older: replace_supports
+    $("intermediate").checked = c.intermediate !== false;
+    $("dashes_on").value = c.weld_edges === true ? "all" : c.weld_mid !== false ? "mid" : "none";
     $("weld_feet").checked = c.weld_feet !== false;
     $("weld_one_line").checked = c.weld_one_line === true;
     $("min_shrink").value = c.min_shrink;
-    $("spacing").value = c.spacing;
+    $("spacing").value = c.spacing > 0 ? c.spacing : -1;                       // 0.5.4 and older: 0 = by filament
     $("weld_gap").value = c.weld_gap;
     $("weld_dash").value = c.weld_dash;
     $("weld_width").value = c.weld_width;
     $("weld_interface").value = c.weld_interface;
     $("brim_width").value = c.brim_width;
-    $("brim_gap").value = c.brim_gap === 0.1 && !(c.rev >= 2) ? 0 : c.brim_gap;       // the default of 0.5.1 and older, which saved no rev
     saved = read();
     refresh();
   }
@@ -268,6 +286,29 @@ _CONFIG_UI = """
   });
   $("save").addEventListener("click", function () { var c = read(); justSaved = true; window.orca.saveConfig(c); });
   $("restore").addEventListener("click", function () { window.orca.restoreDefaults(); });
+  // Orca lets no link out of this page, so the name of a setting opens its picture right here.
+  var GUIDE = "github.com/akaspin/orca-curl-anchors", PICS = "https://raw.githubusercontent.com/akaspin/orca-curl-anchors/main/docs/img/settings/";
+  document.querySelectorAll(".row label:not([data-plain])").forEach(function (name) {
+    var slug = name.textContent.toLowerCase().replace(/ /g, "-");
+    name.className = "more"; name.tabIndex = 0; name.title = "Show what it does";
+    name.setAttribute("role", "button"); name.setAttribute("aria-expanded", "false");
+    function toggle(e) {
+      e.preventDefault();                                        // a click on a name must not switch its tick
+      var was = document.querySelector(".look"), open = name.classList.contains("open");
+      if (was) was.remove();
+      document.querySelectorAll("label.open").forEach(function (n) { n.classList.remove("open"); n.setAttribute("aria-expanded", "false"); });
+      if (open) return;
+      name.classList.add("open"); name.setAttribute("aria-expanded", "true");
+      var box = document.createElement("div"), img = new Image(), text = document.createElement("div");
+      box.className = "look"; text.className = "hint"; img.alt = name.textContent;
+      text.textContent = "All the settings with pictures: " + GUIDE + "#" + slug;
+      img.onerror = function () { img.remove(); text.textContent = "The picture did not load, is there a network? It is at " + GUIDE + "#" + slug; };
+      img.src = PICS + slug + ".png";
+      box.append(img, text); name.parentNode.after(box);
+    }
+    name.addEventListener("click", toggle);
+    name.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") toggle(e); });
+  });
   window.orca.onConfig(show);
 </script>
 """
@@ -414,10 +455,12 @@ def _cfg(self):
         c = json.loads(self.get_config() or "{}")
     except (TypeError, ValueError):
         c = {}
-    c = {**_DEFAULTS, **(c if isinstance(c, dict) else {})}
-    if c["brim_gap"] == 0.1 and "rev" not in c:      # saved by 0.5.1 and older, where it was the default: the brim lies close by the anchor now
-        c["brim_gap"] = 0.0
-    return c
+    c = c if isinstance(c, dict) else {}
+    if c.get("on_part") is False:                    # saved by 0.5.4 and older
+        c.setdefault("build_plate_only", True)
+    if c.get("replace_supports") is False:
+        c.setdefault("merge_supports", False)
+    return {**_DEFAULTS, **c}
 
 
 # 10 mm holds ABS (printed). The other plastics by the slicer's own measure of warping: the length at which a
@@ -508,7 +551,7 @@ def _weld(cfg):
             v = _DEFAULTS[k]
         return 1.0 if v < 0 else v
     gap = one("weld_gap")
-    return (gap, one("weld_dash") or 1.0) if gap > 0 else None
+    return (gap, one("weld_dash") or 1.0) if gap > 0 and (cfg["weld_mid"] or cfg["weld_edges"] or cfg["weld_feet"]) else None
 
 
 def _shrinks(ctx, obj):
@@ -839,9 +882,10 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         supports = _has_supports(obj)
         warps, plastic = _warps(ctx, obj, cfg)
         gap, _ = _spacing(ctx, obj, cfg)
-        stand = bool(cfg["on_part"]) and not (supports and _flag(obj, "support_on_build_plate_only"))
-        swap = bool(cfg["replace_supports"]) and supports and bool(ask)
-        key = (warps, gap, stand, swap, no.key(), ask.key())
+        stand = not cfg["build_plate_only"] and not (supports and _flag(obj, "support_on_build_plate_only"))
+        swap = bool(cfg["merge_supports"]) and supports and bool(ask)
+        mids = bool(cfg["intermediate"])
+        key = (warps, gap, stand, mids, swap, no.key(), ask.key())
         if it["key"] == key:
             return "nothing changed"
         it.update(key=key, body=None, lines=[], bodies=None, anchors=0, too_many=0, why="", instead=None,
@@ -851,12 +895,12 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
             return it["why"]
 
         def search(keep=None, tag="", close=()):
-            k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{tag}-{ask.key() if ask else ''}"
+            k = f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{mids:d}-{tag}-{ask.key() if ask else ''}"
             k += "-close " + hashlib.sha1(b"|".join(sorted(close))).hexdigest() if close else ""
             if k not in _CACHE:
-                made = _CACHE.setdefault(f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-made", {})
+                made = _CACHE.setdefault(f"{_geo_key(it['part'])}-{gap:g}-{stand:d}-{mids:d}-made", {})
                 with contextlib.redirect_stdout(io.StringIO()):         # the fit prints per point
-                    _CACHE[k] = anchor_trees.build_object(it["part"], {**anchor_trees.P, "spacing": gap, "on_part": stand},
+                    _CACHE[k] = anchor_trees.build_object(it["part"], {**anchor_trees.P, "spacing": gap, "on_part": stand, "between": mids},
                                                           log=lambda *_: None, progress=None if close else note, keep=keep, made=made,
                                                           asked=ask.has if ask else None, no=no or None, close=close)
             return _CACHE[k]
@@ -966,8 +1010,8 @@ class CurlAnchors(orca.slicing.SlicingPipelineCapabilityBase):
         note(0.0, "writing the anchors")
         msg = []
         out, st = G.anchor_gcode(text.splitlines(), items, log=msg.append,
-                                 brim=(cfg["brim_width"], cfg["brim_gap"]), progress=note,
-                                 dash=_weld(cfg), dash_edges=bool(cfg["weld_edges"]), dash_feet=bool(cfg["weld_feet"]), one_line=bool(cfg["weld_one_line"]), width=cfg["weld_width"],
+                                 brim=(cfg["brim_width"], 0.0), progress=note,
+                                 dash=_weld(cfg), dash_mids=bool(cfg["weld_mid"]), dash_edges=bool(cfg["weld_edges"]), dash_feet=bool(cfg["weld_feet"]), one_line=bool(cfg["weld_one_line"]), width=cfg["weld_width"],
                                  interface=cfg["weld_interface"])
         if st.get("blocks"):
             with open(ctx.gcode_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
