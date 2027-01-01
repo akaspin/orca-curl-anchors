@@ -6,7 +6,7 @@
 # name = "Curl Anchors"
 # description = "Anti-curl anchors: finds the overhanging edges that shrinkage lifts and writes drop-shaped ties with a brim under them into the G-code."
 # author = "akaspin"
-# version = "0.5.5"
+# version = "0.5.6"
 # type = "slicing-pipeline"
 # ///
 """Curl Anchors: the edges that curl up are found where the slicer's own support detection sees
@@ -106,7 +106,7 @@ _DEFAULTS = {"enabled": True,
              "weld_edges": False,     # dashes on the anchors at the edges and corners
              "weld_feet": False,      # dashes under the anchors that stand on the part
              "weld_width": -1.0,      # mm, how wide the nose of an anchor is where it touches the part: -1 = one line, by the nozzle; two at the most
-             "weld_one_line": False,  # the nose of an anchor at the part: False = two lines, there and back; True = one, shorter, breaks off easier
+             "weld_one_line": False,  # the nose of an anchor at the part: False = two lines, there and back; True = one, shorter: on the trial plate it came off harder than two
              "weld_interface": 0.0,   # mm, width of the weld printed with the support interface filament, 0 = with the part's own
              "brim_width": 5.0}       # mm of brim around each anchor base on the first layer, fused to it, 0 = none
 # The plugin's own settings page in Orca's plugin dialogs (instead of the raw JSON editor). Orca
@@ -185,7 +185,7 @@ _CONFIG_UI = """
   <span class="hint">how wide the tip of an anchor is where it touches the part, under steep edges: wider holds more and leaves more of a scar. -1 = one line of the slicer, about 0.4 mm with a 0.4 mm nozzle; never less than one line or more than two</span></div>
 <div class="row"><label for="weld_one_line">One-line tip</label>
   <span><input type="checkbox" id="weld_one_line"></span>
-  <span class="hint">under steep edges: off = the tip is two lines, there and back, which hold more; on = a single line, very short, which comes off easier, often by itself as the part cools</span></div>
+  <span class="hint">under steep edges: off = the tip is two lines, there and back; on = a single line, very short. In our trial print the single line was harder to break off than the two, so leave it off</span></div>
 <div class="row"><label for="weld_interface">Interface tip width</label>
   <span><input type="number" id="weld_interface" min="0" max="3" step="0.1"><span class="unit">mm</span></span>
   <span class="hint">the tip is printed with the filament set as Support interface filament, wider and without dashes, on the layers where Orca prints support interface under this part (supports on, Top Z distance 0). 1.2 mm is three lines. 0 = with the filament of the part</span></div>

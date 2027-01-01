@@ -58,6 +58,9 @@ P = dict(
     neck_grow=0.12,     # half width per mm
     spacing=10.0,       # widest gap between neighbouring lines of an edge, mm (ABS; the plugin sets it by filament)
     fit_step=1.5,       # drops fitted every 1.5 mm along the line, mm
+    meet=4.0,           # where two lines run together at less than meet_deg only one goes on, the other ends this far from it, mm: at the
+    meet_deg=55.0,      # sharp tip of a prow three anchors had grown into one and baked on, the tip came out as a lump (printed 2027-01-01;
+                        # they touch from 3.8 mm). Edges that meet at 97-123 deg (heads) and ribs across a shelf's edge printed well
     between=True,       # the lines between those at the edges and corners (user, 2027-01-01); False = not them. A surface with no edge at all
                         # keeps its lines: nothing else holds it
     on_part=True,       # where the part itself is below: an anchor from its top surface (stand)
@@ -459,7 +462,8 @@ def boxed(mesh, line, p=P, n=3, drop=0.25):
     a = np.pi * np.arange(16) / 8; D = np.column_stack([np.cos(a), np.sin(a), 0 * a])
     hit, ray, _ = mesh.ray.intersects_location(np.repeat(q, 16, 0), np.tile(D, (len(q), 1)))
     d = np.full(16 * len(q), np.inf)
-    np.minimum.at(d, ray, np.linalg.norm(hit - np.repeat(q, 16, 0)[ray], axis=1))
+    if len(ray):                                            # nothing around it at all: an empty answer has no columns
+        np.minimum.at(d, ray, np.linalg.norm(hit - np.repeat(q, 16, 0)[ray], axis=1))
     d = d.reshape(-1, 16)
     shut = np.zeros(len(q), bool); u = np.linspace(0.15, 0.95, 6)
     for i, (c, r) in enumerate(zip(q, d)):
@@ -468,7 +472,9 @@ def boxed(mesh, line, p=P, n=3, drop=0.25):
                 shut[i] = True; break
             s = np.vstack([c + D[k] * (r[k] * u)[:, None] for k in (j, j + 8)]); s[:, 2] = roof[i]
             top, ray, _ = mesh.ray.intersects_location(s, np.tile([0.0, 0.0, 1.0], (len(s), 1)))
-            up = np.full(len(s), np.inf); np.minimum.at(up, ray, top[:, 2] - s[ray, 2])
+            up = np.full(len(s), np.inf)
+            if len(ray):
+                np.minimum.at(up, ray, top[:, 2] - s[ray, 2])
             free = (up.reshape(2, -1) > 3.0)                    # no ceiling there, on the way to either wall
             side = (free.mean(1) > 0.3) & (r[[j, j + 8]] >= p["narrow"] / 2)
             if not side.any() or (r.max() < p["closed"] and not np.isinf(up.reshape(2, -1)[side]).any()):
@@ -1245,13 +1251,66 @@ def _bitten(q, no, solid, b, mesh, p, share=0.4):
     cut = _solid(b) - solid; parts = sorted(cut.decompose(), key=lambda m: -m.volume())
     if not parts or parts[0].volume() < 0.75 * _solid(b).volume():
         return None
-    m = parts[0].to_mesh(); r = trimesh.Trimesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts), process=True)
+    m = parts[0].to_mesh(); r = trimesh.Trimesh(np.asarray(m.vert_properties)[:, :3], np.asarray(m.tri_verts), process=False)     # merging float32 duplicates breaks the volume
     d = np.abs(trimesh.proximity.closest_point(r, c)[1]); gone = no.hits(c) | (d > 0.1) & (np.abs(trimesh.proximity.closest_point(b, c)[1]) <= 0.1)
     size = float(np.linalg.norm(np.diff(c, axis=0), axis=1).sum())
     if gone.mean() > share or size * (1 - gone.mean()) < p["free_line"] or r.bounds[0][2] > b.bounds[0][2] + 0.05 or r.bounds[1][2] < b.bounds[1][2] - 0.3:
         return None
     foot = lambda m: (lambda s: 0.0 if s is None else s.area)(__import__("gcode_anchors").sections(m, [b.bounds[0][2] + 0.1])[0])
     return r if foot(r) > 0.7 * foot(b) else None
+
+
+def parted(lines, p=P, first=None, mid=()):
+    """The lines with no two anchors run together in a sharp corner: [(line, the one it was cut from)]. Of those that meet at
+    a small angle the one between the others goes on to the end (the keel of a prow), of two the longer; the rest end `meet` mm
+    short of it, or are left out where less than `free_line` mm would stay. So is a line beside another all the way. Lines that
+    run side by side further apart than that, as the ribs of a shelf, are left alone. A line
+    between the edges (mid: their bytes) gives way to one at an edge, a stub to a line twice as long. first(line): such a one is cut last."""
+    from scipy.spatial.distance import cdist
+    size = lambda c: float(np.linalg.norm(np.diff(c, axis=0), axis=1).sum()) if len(c) > 1 else 0.0
+    R, n = p["meet"], len(lines); side = min(2.5, 0.6 * p["spacing"])
+    if R <= 0 or n < 2:
+        return [(q, q) for q in lines]
+    fine = []
+    for q in lines:
+        q = np.asarray(q, float); c = np.asarray(_resample(q, 0.3), float)
+        fine.append(np.vstack([q[:1], c[1:-1], q[-1:]]) if len(c) > 2 else q)
+    lo, hi = np.array([c.min(0) for c in fine]), np.array([c.max(0) for c in fine])
+
+    def away(c, k):                                         # the way the line goes on from its point k, over 4 mm
+        d = np.linalg.norm(c - c[k], axis=1); e = c[np.abs(d - R).argmin()] - c[k]; return e / max(np.linalg.norm(e), 1e-9)
+
+    def angle(a, b):
+        """Degrees between two lines that meet, or None."""
+        D = cdist(a, b); i, j = np.unravel_index(D.argmin(), D.shape); r = D[i, j]
+        if r > R:
+            return None
+        if min(D.min(1).max(), D.min(0).max()) <= side:     # one beside the other all the way
+            return 0.0
+        at_end = min(np.linalg.norm(a[[0, -1]] - a[i], axis=1).min(), np.linalg.norm(b[[0, -1]] - b[j], axis=1).min()) <= 1.5
+        if not at_end or D.min(1).max() < r + 1.0 or D.min(0).max() < r + 1.0:      # passing by, or side by side with room
+            return None
+        t = float(np.degrees(np.arccos(np.clip(away(a, i) @ away(b, j), -1, 1)))); return t if t <= p["meet_deg"] else None
+    met = [{} for _ in lines]
+    for i in range(n):
+        for j in np.flatnonzero((lo[:i] - R < hi[i]).all(1) & (hi[:i] + R > lo[i]).all(1)):
+            if (t := angle(fine[i], fine[j])) is not None:
+                met[i][int(j)] = met[int(j)][i] = t
+    if not any(met):
+        return [(q, q) for q in lines]
+    L = [float(np.linalg.norm(c[-1] - c[0])) for c in fine]               # end to end: the rim of a groove is long and holds little
+    order = sorted(range(n), key=lambda i: (not (first is not None and first(lines[i])), 2 * L[i] < max((L[j] for j in met[i]), default=0), lines[i].tobytes() in mid, -len(met[i]), np.mean(list(met[i].values()) or [0]), -round(L[i], 1), i))
+    kept = {}
+    for i in order:
+        c = fine[i]; by = [kept[j] for j in met[i] if kept.get(j) is not None]
+        if not by:
+            kept[i] = c if met[i] else np.asarray(lines[i]); continue
+        free = cdist(c, np.vstack(by)).min(1) >= R
+        if free.all():
+            kept[i] = c; continue
+        runs = [c[r] for r in np.split(np.arange(len(c)), np.flatnonzero(np.diff(free)) + 1) if free[r[0]]]
+        best = max(runs, key=size, default=c[:0]); kept[i] = best if size(best) >= p["free_line"] else None
+    return [(lines[i] if len(kept[i]) == len(fine[i]) else kept[i], lines[i]) for i in range(n) if kept[i] is not None]
 
 
 def _low(q, p=P):
@@ -1322,6 +1381,9 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     if keep is not None:
         lines = [q for q in lines if keep(q)]
     held = found - len(lines)
+    between = {np.asarray(q["pts"], float).tobytes() for q in an if q["kind"] == "mid"}
+    pairs = parted(lines, p, asked, between) if len(lines) <= MAX_LINES else [(q, q) for q in lines]
+    cut_short = {q.tobytes(): o.tobytes() for q, o in pairs if q is not o}; met = len(lines) - len(pairs) + len(cut_short); lines = [q for q, _ in pairs]
     opened = open_below(mesh, lines)
     over = [q for q, o in zip(lines, opened) if not o]          # the part itself is below
     lines = [q for q, o in zip(lines, opened) if o]
@@ -1400,6 +1462,7 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
             note(0.4 + 0.55 * k / len(lines), f"building anchor {k + 1} of {len(lines)}")
             done.append(one(q))
     mid = {np.asarray(q["pts"], float).tobytes() for q in an + smooth if q["kind"] != "corner"}
+    mid |= {k for k, o in cut_short.items() if o in mid}
     mid |= {t.tobytes() for k, v in made.get("hung", {}).items() if k in mid for t in v}
     mid |= {d[0].tobytes() for q, d in zip(lines, done) if d is not None and q.tobytes() in mid}
     held += sum(d is None for d in done)
@@ -1434,7 +1497,7 @@ def build_object(mesh, p=P, a=None, log=print, threads=None, model=False, progre
     bodies = [b for b in bodies if b is not None]
     body = (trimesh.boolean.union(bodies, engine="manifold") if len(bodies) > 1 else bodies[0]) if bodies else None
     info = dict(grid=a, voxels=nvox, seams=len(s), lines=len(an), keels=len(ke), model_s=round(t1 - t0, 1),
-                anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=len(over), stood=stood, held=held, small=small, mid=mid, feet=feet, past={q.tobytes(): beyond[k] for q, b in zip(lines, each) for k in [(b"near" if q.tobytes() in close else b"raw") + q.tobytes()] if b is not None and k in beyond},
+                anchors_s=round(time.time() - t1, 1), bodies=each, low=len(low), closed=len(over), stood=stood, held=held, small=small, met=met, mid=mid, feet=feet, past={q.tobytes(): beyond[k] for q, b in zip(lines, each) for k in [(b"near" if q.tobytes() in close else b"raw") + q.tobytes()] if b is not None and k in beyond},
                 limp=_limp([(ln, b) for ln, b in zip(lines, each) if b is not None], limp, body, p))
     log(f"anchors: grid {a} mm, {nvox} voxels, seams {len(s)}, intermediate {len(an)}, lowest lines {len(ke)}, "
         f"model {info['model_s']} s, bodies {info['anchors_s']} s")

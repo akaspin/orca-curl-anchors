@@ -68,7 +68,7 @@ The names in the settings window open the same pictures.
 | [Dash gaps](#dash-gaps) | -1 | the gaps between the dashes |
 | [Dash length](#dash-length) | -1 | the dashes themselves |
 | [Tip width](#tip-width) | -1 | how wide an anchor touches the part |
-| [One-line tip](#one-line-tip) | off | a weaker tip that comes off by itself |
+| [One-line tip](#one-line-tip) | off | a single line at the part instead of two; harder to break off in our trial |
 | [Interface tip width](#interface-tip-width) | 0 mm | the tip in the support interface filament |
 | [Brim width](#brim-width) | 5 mm | brim around the base of an anchor |
 
@@ -152,7 +152,7 @@ One layer from above: the walls of the part on the left, an anchor on the right.
 
 ### One-line tip
 
-Under steep edges: off = the tip of an anchor is two lines, there and back; on = a single line, shorter, that comes off easier, often by itself as the part cools.
+Under steep edges: off = the tip of an anchor is two lines, there and back; on = a single line, shorter. In our trial print the single line was harder to break off than the two, so leave it off.
 
 One layer from above.
 
@@ -212,7 +212,10 @@ part, at 60° or more to the faces beside it where there is room for that. Where
 most and never flatter than 30° to a face: a sheet of plastic that lies along a face bakes onto it and does not come off. A bent anchor is the last
 resort. An edge with no room for any of these gets no anchor, and the message after slicing counts it.
 
-Under a steep edge the anchor is a loop that runs out into a tip a quarter of a millimetre long, square to the face of the part. The tip is two lines that run out into a sharp point at the part: the nozzle starts at the far side of the loop, goes to the part and comes back, so the plastic flows already where it has to weld, and the weld is still only one line wide. With **Tip width** above that the two lines stay apart at the part. The sizes are for a 0.4 mm nozzle and grow with the line width. With **One-line tip** on it is a single line, 0.15 mm long, and the nozzle starts at the part: it held the edges of a print in ABS to the end and came off by itself while the part cooled.
+Under a steep edge the anchor is a loop that runs out into a tip a quarter of a millimetre long, square to the face of the part. The tip is two lines that run out into a sharp point at the part: the nozzle starts at the far side of the loop, goes to the part and comes back, so the plastic flows already where it has to weld, and the weld is still only one line wide. With **Tip width** above that the two lines stay apart at the part. The sizes are for a 0.4 mm nozzle and grow with the line width. With **One-line tip** on it is a single line, 0.15 mm long, and the nozzle starts at the part: on a trial plate in ABS it was harder to break off than the two lines.
+
+Where edges run together in a sharp corner, as at the tip of a prow, only the one between the others is held up to the tip. The anchors of the others end 4 mm short of it:
+close together they grow into one lump and bake onto the tip. Edges that meet at more than 55° and the lines under a shelf are not touched.
 
 On the bed the anchor and its brim keep at least a line's width away from the part, while the brim itself is fused to the anchor.
 
