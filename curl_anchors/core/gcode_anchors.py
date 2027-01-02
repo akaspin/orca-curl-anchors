@@ -42,9 +42,10 @@ def _whole(loops):
     return unary_union(polys(g)) if polys(g) else None
 
 
-def sections(mesh, zs):
+def sections(mesh, zs, off=0.05):
     """trimesh loses an outline that touches itself, or leaves it open, now and then: a layer goes missing and all of the
-    anchor above it with it, or cracks an outline in two. So every section is checked against manifold's, by area, and taken from there if it is off."""
+    anchor above it with it, or cracks an outline in two. So every section is checked against manifold's, by area, and taken from there if it is off by more than off mm2.
+    On a thread whose thin triangles cross trimesh fills the hole in, or gives up (a printed nut, 2027-01-02)."""
     import manifold3d as m3
     out = []
     zs = list(zs); secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=zs)
@@ -53,12 +54,15 @@ def sections(mesh, zs):
     for z, s in zip(zs, secs):
         g = None
         if s is not None:
-            polys_ = [Polygon(p.exterior.coords, [h.coords for h in p.interiors]) for p in s.polygons_full]
-            g = unary_union(polys_).buffer(0) if polys_ else None
+            try:
+                polys_ = [Polygon(p.exterior.coords, [h.coords for h in p.interiors]) for p in s.polygons_full]
+                g = unary_union(polys_).buffer(0) if polys_ else None
+            except ValueError:                              # "unable to recover polygon!"
+                g = None if whole else _whole(s.discrete)
         if whole:
             c = solid.slice(float(z)); a = c.area()
             # at the height of a level face the two may take either side of it: only an outline trimesh has trouble with counts
-            if abs(a - (0.0 if g is None else g.area)) > min(0.02 * a, 0.05) and (        # a crack a hair wide across one anchor of many is that little
+            if abs(a - (0.0 if g is None else g.area)) > min(0.02 * a, off) and (        # a crack a hair wide across one anchor of many is that little
                     s is not None or min(solid.slice(float(z) + d).area() for d in (-0.02, 0.02)) > 0.5 * a):
                 g = _whole(c.to_polygons())
         elif s is not None and any(p is None for p in s.polygons_closed):
@@ -78,7 +82,7 @@ def polys(g):
         return []
     if isinstance(g, Polygon):
         return [g]
-    return [p for p in getattr(g, "geoms", []) if isinstance(p, Polygon)]
+    return [p for q in getattr(g, "geoms", []) for p in polys(q)]            # a mended outline is a collection with a multipolygon in it
 
 
 def _stroke(p):

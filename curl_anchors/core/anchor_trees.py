@@ -87,16 +87,8 @@ def radius(dtt, p=P):
 
 def _slices(mesh, z):
     """Part cross-sections at heights z as shapely geometry (empty where nothing)."""
-    from shapely.geometry import Polygon
-    from shapely.ops import unary_union
-    out = []
-    secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=list(z))
-    for s in secs:
-        if s is None:
-            out.append(None); continue
-        polys = [Polygon(p.exterior.coords, [h.coords for h in p.interiors]) for p in s.polygons_full]
-        out.append(unary_union(polys).buffer(0) if polys else None)
-    return out
+    from gcode_anchors import sections
+    return sections(mesh, z, off=0.5)
 
 
 def _resample(Pts, step):

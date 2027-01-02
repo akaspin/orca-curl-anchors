@@ -47,13 +47,8 @@ def _op(name, a, b):
 def slices(mesh, h=0.2):
     """Layer slices of the mesh (bed at z=0) at layer mids: [(z_bottom, z_top, geometry)]."""
     zs = np.arange(h / 2, mesh.bounds[1][2], h)
-    out = []
-    secs = mesh.section_multiplane(plane_origin=[0, 0, 0], plane_normal=[0, 0, 1], heights=list(zs))
-    for z, s in zip(zs, secs):
-        g = unary_union([Polygon(p.exterior.coords, [i.coords for i in p.interiors]).buffer(0)
-                         for p in (s.polygons_full if s is not None else [])])
-        out.append((z - h / 2, z + h / 2, g))
-    return out
+    from gcode_anchors import sections
+    return [(z - h / 2, z + h / 2, Polygon() if g is None else g) for z, g in zip(zs, sections(mesh, zs, off=0.5))]
 
 
 def overhangs(layers, threshold=30.0, fw=0.42):
